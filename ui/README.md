@@ -2,7 +2,7 @@
 
 A feed for the showcase, laid out like the desktop X (Twitter) timeline. The audience sees the agents propose, question, veto and run each move the dog makes, alongside a top-down map of where the dog has walked.
 
-**Status: layout only.** `feed.html` plays back a scripted sample mission (`SAMPLE_EVENTS` in the file). It isn't connected to the dog or to any agent yet.
+`feed.html` plays back a scripted sample mission (`SAMPLE_EVENTS` in the file), or follows a real run in [live mode](#live-mode).
 
 ## Run it
 
@@ -61,6 +61,17 @@ Each post is one event. The shape is meant to be written as one JSON line per ev
 | `step_done` / `step_active` | Index into the mission's step list on the left |
 
 The room layout (size, chair, people, goal zone) is in `MISSION` near the top of the script.
+
+## Live mode
+
+Watch a real run from another laptop on the same Wi-Fi.
+
+1. On the laptop driving the dog, in a second terminal: `./run.sh feed`. It prints this laptop's IP. If macOS asks whether Python may accept incoming connections, allow it.
+2. On the watching laptop: `./run.sh watch <that IP>`. This opens `ui/feed.html?live=http://<IP>:8765` in Chrome.
+
+Neither command needs the venv. The bottom of the right sidebar shows "Live · following <file>" when connected.
+
+The server follows the newest `runs/*.jsonl` and streams each line as it's written; when a new run starts, the feed clears and switches to it. Today's single agent posts as the Pilot (its reasoning, then each tool call), YOLO detections post as the Scout, and the run's end posts as the Scribe. The map shows the walked path from the start point, with the start direction pointing right. Without `?live` the page plays the sample mission as before.
 
 ## Wiring it up later
 
