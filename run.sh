@@ -3,8 +3,21 @@
 #   ./run.sh           keyboard driving   (drive.py)
 #   ./run.sh wander    autonomous wander  (wander.py)
 #   ./run.sh probe     read-only lidar/camera check (sensors_probe.py)
+#   ./run.sh feed      share the live feed: stream runs/ to other laptops (ui/live_server.py)
+#   ./run.sh watch IP  watch another laptop's run in the feed (opens ui/feed.html)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+# Feed commands need only the standard library, so they run without the venv.
+case "${1:-}" in
+  feed) shift; exec python3 ui/live_server.py "$@" ;;
+  watch)
+    ip="${2:?usage: ./run.sh watch <IP of the laptop running ./run.sh feed>}"
+    case "$ip" in http*) url="$ip" ;; *:*) url="http://$ip" ;; *) url="http://$ip:8765" ;; esac
+    page="file://$PWD/ui/feed.html?live=$url"
+    echo "Opening $page"
+    open -a "Google Chrome" "$page" 2>/dev/null || open "$page"
+    exit 0 ;;
+esac
 source .venv/bin/activate
 #   Extra args pass through, e.g.  ./run.sh drive --mode ap
 #                                  ./run.sh probe --mode sta --ip 172.20.10.11

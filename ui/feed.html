@@ -586,6 +586,7 @@ function TitleBar(title, sub, withBack) {
 }
 
 function MapSvg() {
+  if (LIVE) return LiveMapSvg();
   const { w, h } = MISSION.room, g = MISSION.goalZone;
   let s = `<svg class="map" viewBox="-0.2 -0.2 6.4 4.4" role="img" aria-label="Top-down map of the lab and Grayson's path">`;
   for (let x = 1; x < w; x++) s += `<line class="grid" x1="${x}" y1="0" x2="${x}" y2="${h}"/>`;
@@ -605,7 +606,7 @@ function MapSvg() {
 function status() {
   const p = S.path.at(-1);
   return {
-    goal: p ? `${Math.max(0, MISSION.goalZone.x - p.x).toFixed(1)} m` : "–",
+    goal: p && !LIVE ? `${Math.max(0, MISSION.goalZone.x - p.x).toFixed(1)} m` : "–",
     heading: p ? `${Math.round(p.h)}°` : "–",
     walked: `${S.walked.toFixed(1)} m`,
     actions: String(S.actions),
@@ -642,7 +643,7 @@ function renderSide() {
     <section class="side-card"><h2>Mission</h2><div class="pad">
       <p>${esc(MISSION.goal)}</p>
       <button class="btn-pill btn-blue" data-restart>Restart mission</button></div></section>
-    ${S.hideSteps ? "" : `<section class="side-card"><h2>Mission steps<button class="icon-btn" data-hide-steps aria-label="Hide mission steps">${icon("close")}</button></h2>
+    ${S.hideSteps || !MISSION.steps.length ? "" : `<section class="side-card"><h2>Mission steps<button class="icon-btn" data-hide-steps aria-label="Hide mission steps">${icon("close")}</button></h2>
       ${MISSION.steps.map((name, i) => {
         const posts = S.shown.filter((e) => e._step === i);
         const who = [...new Set(posts.map((e) => e.agent))].filter((k) => k !== "system").slice(0, 3);
@@ -660,7 +661,7 @@ function renderSide() {
         <div class="who"><div class="bold">${AGENTS[k].name}${Verified()}</div><div class="muted">@${AGENTS[k].handle}</div></div>
         <button class="btn-pill btn-light btn-sm" data-profile="${k}">View</button></div>`).join("")}
       <a class="show-more" data-go="agents">Show more</a></section>
-    <div class="side-foot"><span>IF Lab</span><span>Grayson, a Unitree Go2 Air</span><span>Sample mission, not live</span></div>`;
+    <div class="side-foot"><span>IF Lab</span><span>Grayson, a Unitree Go2 Air</span><span>${LIVE ? `Live · ${esc(LIVE_STATE.status)}` : "Sample mission, not live"}</span></div>`;
 }
 
 /* ─── views ─────────────────────────────────────────────────── */
@@ -757,6 +758,7 @@ const VIEWS = {
   },
   logList() {
     if (!S.shown.length) return `<div class="empty"><h3>No lines yet</h3><p>Each post adds a line here.</p></div>`;
+    if (LIVE) return `<pre class="log">${(S.log || []).map((r) => esc(JSON.stringify(r))).join("\n")}</pre>`;
     return `<pre class="log">${S.shown.map(({ _at, _step, ...e }) => esc(JSON.stringify({ t: new Date(_at).toISOString(), ...e }))).join("\n")}</pre>`;
   },
 
@@ -800,13 +802,13 @@ function reset(goal = DEFAULT_GOAL) {
 
 function schedule(ms) {
   clearTimeout(S.timer);
-  if (!S.playing || S.i >= SAMPLE_EVENTS.length) return;
+  if (LIVE || !S.playing || S.i >= SAMPLE_EVENTS.length) return;
   S.timer = setTimeout(() => { post(SAMPLE_EVENTS[S.i++]); schedule(DELAY / S.speed); }, ms);
 }
 
 function post(src) {
   const ev = { ...src, _at: Date.now(), _step: S.step };
-  if (ev.kind === "mission") ev.text = `New mission: <b>${esc(MISSION.goal)}</b>\nObstacle avoidance on. 150 steps max.`;
+  if (ev.kind === "mission" && !ev.text) ev.text = `New mission: <b>${esc(MISSION.goal)}</b>\nObstacle avoidance on. 150 steps max.`;
   if (ev.step_active != null) { S.stepStatus[ev.step_active] = "active"; S.step = ev._step = ev.step_active; }
   if (ev.step_done != null) S.stepStatus[ev.step_done] = "done";
   if (ev.action) S.actions++;
@@ -843,6 +845,7 @@ function setSpeed(v) {
 document.addEventListener("click", (e) => {
   if (e.target.closest("#compose-post")) {
     const goal = $("#compose").value.trim();
+    if (LIVE) return;   // the feed only watches; missions are started on the driving laptop
     if (goal) reset(/[.!?]$/.test(goal) ? goal : goal + ".");
     return;
   }
@@ -852,7 +855,7 @@ document.addEventListener("click", (e) => {
   if (t.dataset.profile) return go("profile", { agent: t.dataset.profile });
   if (t.dataset.go) { go(t.dataset.go); if (t.dataset.focus) $("#compose")?.focus(); return; }
   if (t.dataset.tab) { S.view.tab = t.dataset.tab; return renderView(); }
-  if (t.hasAttribute("data-restart")) return reset(MISSION.goal);
+  if (t.hasAttribute("data-restart")) return LIVE ? liveConnect() : reset(MISSION.goal);
   if (t.hasAttribute("data-hide-steps")) { S.hideSteps = true; return renderSide(); }
   if (t.dataset.speed) return setSpeed(Number(t.dataset.speed));
   if (t.hasAttribute("data-toggle-play")) return setPlaying(!S.playing);
@@ -870,8 +873,114 @@ $("#fab-play").addEventListener("click", () => setPlaying(!S.playing));
 $("#fab-speed").addEventListener("click", () => setSpeed([1, 2, 4][([1, 2, 4].indexOf(S.speed) + 1) % 3]));
 setInterval(() => document.querySelectorAll("time[data-at]").forEach((t) => (t.textContent = ago(+t.dataset.at))), 1000);
 
-setPlaying(true);
-reset();
+/* ─── live mode ─────────────────────────────────────────────── */
+/* feed.html?live=http://<driving laptop>:8765  (or ?live= when served by ui/live_server.py).
+   Each line of the agent's runs/<ts>-agent.jsonl becomes one or more posts. Today's single
+   agent maps onto the Pilot: its reasoning is a Pilot post, each tool call a Pilot action. */
+const LIVE_PARAM = new URLSearchParams(location.search).get("live");
+const LIVE = LIVE_PARAM !== null;
+const LIVE_STATE = { es: null, nextId: 1, origin: null, yaw0: 0, status: "connecting", file: null };
+
+function liveReset(file) {
+  Object.assign(LIVE_STATE, { nextId: 1, origin: null, yaw0: 0, file });
+  MISSION.goal = "Waiting for the agent to start…";
+  MISSION.steps = [];
+  Object.assign(S, { shown: [], byId: {}, log: [], i: 0, path: [], walked: 0, actions: 0, step: 0, unread: 0, newestId: null, stepStatus: [] });
+  renderView();
+}
+
+function livePose(row, which = "pose") {
+  const p = row[which] || row.pose;
+  if (!Array.isArray(p) || p.length < 2) return undefined;
+  const L = LIVE_STATE;
+  if (!L.origin) {
+    L.origin = [p[0], p[1]];
+    // heading_deg is clockwise from the start direction; yaw_rad is the dog's CCW world yaw.
+    if (row.yaw_rad != null && row.heading_deg != null) L.yaw0 = row.yaw_rad + (row.heading_deg * Math.PI) / 180;
+  }
+  const dx = p[0] - L.origin[0], dy = p[1] - L.origin[1];
+  const c = Math.cos(-L.yaw0), s = Math.sin(-L.yaw0);
+  // start direction points right on the map; the dog's left is up
+  return { x: dx * c - dy * s, y: -(dx * s + dy * c), h: row.heading_deg ?? (S.path.at(-1)?.h || 0) };
+}
+
+const num = (v, d = 2) => (typeof v === "number" ? v.toFixed(d) : v);
+
+function liveRow(row) {
+  const id = () => LIVE_STATE.nextId++;
+  const out = [];
+  if (row.event === "start") {
+    MISSION.goal = row.goal || "(no goal)";
+    const bits = [row.model && `Model ${esc(row.model)}`, row.avoid != null && `obstacle avoidance ${row.avoid ? "on" : "off"}`,
+                  row.speed && `speed ${row.speed}`].filter(Boolean).join(" · ");
+    out.push({ id: id(), agent: "system", kind: "mission", text: `New mission: <b>${esc(MISSION.goal)}</b>${bits ? "\n" + bits : ""}`,
+               pose: livePose({ pose: row.start_pos, heading_deg: 0 }) });
+  } else if (row.event === "end") {
+    out.push({ id: id(), agent: "scribe", kind: "summary", text: `<b>Run over.</b> ${esc(row.why || "")}\n${S.actions} actions, ${S.walked.toFixed(1)} m walked.` });
+  } else if (row.event === "summary") {
+    const d = row.drift ? esc(typeof row.drift === "string" ? row.drift : JSON.stringify(row.drift)) : "";
+    if (d || row.map) out.push({ id: id(), agent: "scribe", kind: "check", text: [d && `Drift: ${d}`, row.map && esc(row.map)].filter(Boolean).join("\n") });
+  } else if (row.event === "objects") {
+    const objs = (row.objects || []).map((o) => (typeof o === "string" ? o : [o.label || o.name || o.cls, o.distance_m != null && `${num(o.distance_m)} m`, o.bearing_deg != null && `${Math.round(o.bearing_deg)}°`].filter(Boolean).join(" ")));
+    out.push({ id: id(), agent: "scout", kind: "finding", text: objs.length ? `I can see: <b>${esc(objs.join(", "))}</b>` : "Nothing recognised in this frame.", pose: livePose(row) });
+  } else if (row.event === "ranges") {
+    // lidar sweep: too chatty for the feed; the Log view still shows every line
+  } else if (row.step != null) {
+    S.step = row.step;
+    let thoughtId = null;
+    if (row.text) { thoughtId = id(); out.push({ id: thoughtId, agent: "pilot", kind: "proposal", text: esc(row.text), pose: livePose(row) }); }
+    for (const c of row.calls || []) {
+      out.push({ id: id(), agent: "pilot", kind: "action", text: "", reply_to: thoughtId || undefined,
+        action: { tool: c.tool, args: c.input || {}, result: String(c.result ?? ""), ok: /blocked|fail|error|refus/i.test(String(c.result)) ? false : undefined,
+                  frame: c.image ? "Camera frame sent to the model" : null } });
+    }
+    const after = livePose(row, "pose_after");
+    if (out.length && after) out.at(-1).pose = after;
+    if (!row.calls?.length && row.stop_reason) out.push({ id: id(), agent: "scribe", kind: "check", text: `Model stopped (${esc(row.stop_reason)}).` });
+  } else if (row.text || row.event) {
+    out.push({ id: id(), agent: "scribe", kind: "check", text: esc(row.text || row.event) });
+  }
+  for (const ev of out) { if (ev.pose === undefined) delete ev.pose; post(ev); }
+  S.log = S.log || []; S.log.push(row);
+}
+
+function liveConnect() {
+  LIVE_STATE.es?.close();
+  const base = LIVE_PARAM ? LIVE_PARAM.replace(/\/+$/, "") : "";
+  const es = (LIVE_STATE.es = new EventSource(`${base}/events`));
+  const setStatus = (s) => { LIVE_STATE.status = s; renderSide(); };
+  es.onopen = () => setStatus(LIVE_STATE.file ? `following ${LIVE_STATE.file}` : "connected, no run yet");
+  es.onerror = () => setStatus(`can't reach ${base || location.host}, retrying`);
+  es.addEventListener("run", (m) => { const { file } = JSON.parse(m.data); liveReset(file); setStatus(`following ${file}`); });
+  es.onmessage = (m) => { try { liveRow(JSON.parse(m.data)); } catch (err) { console.warn("bad log line", m.data, err); } };
+}
+
+function LiveMapSvg() {
+  const pts = S.path.length ? S.path : [{ x: 0, y: 0, h: 0 }];
+  let x0 = Math.min(...pts.map((q) => q.x)), x1 = Math.max(...pts.map((q) => q.x));
+  let y0 = Math.min(...pts.map((q) => q.y)), y1 = Math.max(...pts.map((q) => q.y));
+  const pad = 0.6, minW = 3, minH = 2;
+  if (x1 - x0 < minW) { const m = (x0 + x1) / 2; x0 = m - minW / 2; x1 = m + minW / 2; }
+  if (y1 - y0 < minH) { const m = (y0 + y1) / 2; y0 = m - minH / 2; y1 = m + minH / 2; }
+  x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+  // keep the sidebar's 3:2 box from stretching the map
+  const w = Math.max(x1 - x0, (y1 - y0) * 1.5), h = w / 1.5;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  x0 = cx - w / 2; y0 = cy - h / 2;
+  let s = `<svg class="map" viewBox="${x0} ${y0} ${w} ${h}" role="img" aria-label="Grayson's path since the run started">`;
+  for (let x = Math.ceil(x0); x < x0 + w; x++) s += `<line class="grid" x1="${x}" y1="${y0}" x2="${x}" y2="${y0 + h}"/>`;
+  for (let y = Math.ceil(y0); y < y0 + h; y++) s += `<line class="grid" x1="${x0}" y1="${y}" x2="${x0 + w}" y2="${y}"/>`;
+  s += `<circle class="person" cx="0" cy="0" r=".06"/><text x=".1" y="-.1">start</text>`;
+  if (S.path.length) {
+    s += `<polyline class="trail" points="${S.path.map((q) => `${q.x},${q.y}`).join(" ")}"/>`;
+    const last = S.path.at(-1);
+    s += `<g transform="translate(${last.x} ${last.y}) rotate(${last.h})"><rect class="dog-body" x="-.2" y="-.12" width=".4" height=".24" rx=".08"/><circle class="dog-nose" cx=".12" cy="0" r=".045"/></g>`;
+  }
+  return s + "</svg>";
+}
+
+if (LIVE) { setPlaying(true); liveReset(null); liveConnect(); }
+else { setPlaying(true); reset(); }
 </script>
 </body>
 </html>
