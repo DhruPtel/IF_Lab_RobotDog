@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Smoke test, no LLM: 4 random moves, 1.5 s each, 1 s pause between.
 
-  connect (UNITREE_MODE from .env, currently sta) -> obstacle avoidance ON
-  (refuses to run if not confirmed) -> BalanceStand -> 4 moves -> StopMove.
+  connect (UNITREE_MODE from .env, currently sta) -> obstacle avoidance per
+  --avoid (default off) -> BalanceStand -> 4 moves -> StopMove.
 
 ESC or Ctrl+C stops him and exits, same as the other scripts.
 Backward is deliberately not in the pool: he can't see behind him.
@@ -16,6 +16,7 @@ from robot import (
     ConnectFailed,
     QuitRequested,
     Robot,
+    avoid_requested,
     install_quit_handlers,
     read_keys,
     run_app,
@@ -46,15 +47,22 @@ class FourMoves:
     def __init__(self):
         self.quit = asyncio.Event()
         self.robot = Robot(self.quit)
+        self.lost = False
 
     def on_stdin(self):
         if any(k in ("ESC", "CTRL_C", "EOF") for k in read_keys()):
             self.quit.set()
 
     async def hold(self, x, y, z, seconds):
-        """Send (x, y, z) at the path's rate for `seconds`; False if quit."""
+        """Send (x, y, z) at the path's rate for `seconds`; False if quit or the
+        connection dropped (publish_without_callback fails silently on a closed
+        channel, so without this check a dead session still printed 'Done')."""
         end = time.monotonic() + seconds
         while time.monotonic() < end:
+            if not self.robot.connected:
+                say("ABORT  WebRTC connection lost - the dog is not receiving commands (use the remote)")
+                self.lost = True
+                return False
             self.robot.drive(x, y, z)
             try:
                 await asyncio.wait_for(self.quit.wait(), 1.0 / self.robot.rate_hz())
@@ -73,11 +81,7 @@ class FourMoves:
             print(e)
             return 1
         try:
-            state, code = await self.robot.set_avoid(True)
-            if state is not True:
-                say(f"ABORT  obstacle avoidance not confirmed ON (code {code})")
-                return 1
-            say(f"AVOID ON  (path {self.robot.path_name()})")
+            say(await self.robot.apply_avoid(avoid_requested()))
             say(f"BalanceStand -> code {await self.robot.sport('BalanceStand')}")
             moves = random.choices(list(POOL), k=COUNT)
             say(f"Plan: {', '.join(moves)}")
@@ -91,10 +95,12 @@ class FourMoves:
             else:
                 say("Done")
                 return 0
+            if self.lost:
+                return 1
         except QuitRequested:
             pass
-        except asyncio.TimeoutError:
-            say("ABORT  robot stopped answering requests")
+        except asyncio.TimeoutError as e:
+            say(f"ABORT  robot did not answer: {e or 'request timed out'}")
             return 1
         say("Stopped by ESC / Ctrl+C")
         return 0

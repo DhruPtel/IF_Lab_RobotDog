@@ -13,8 +13,22 @@ def load_env(path: Path = ENV_PATH) -> dict:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        env[k.strip()] = v.strip().strip('"').strip("'")
+        env[k.strip()] = _value(v)
     return env
+
+
+def _value(v):
+    """Quoted: the text between the quotes, exactly. Unquoted: up to an inline
+    comment, i.e. a '#' preceded by whitespace (dotenv convention), so
+    `UNITREE_IP=1.2.3.4  # dog` is 1.2.3.4 while a key or password containing
+    '#' with no space before it is kept whole."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] in "\"'" and v[0] in v[1:]:
+        return v[1:v.index(v[0], 1)]
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1] in " \t":
+            return v[:i].rstrip()
+    return v
 
 
 def update_env(set_vars: dict, remove: tuple = (), path: Path = ENV_PATH) -> None:

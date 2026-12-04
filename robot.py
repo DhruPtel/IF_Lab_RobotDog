@@ -1,5 +1,6 @@
-"""Shared Go2 plumbing for drive.py and wander.py: LocalAP connection, sport
-calls, obstacle avoidance, velocity routing, raw-terminal keyboard.
+"""Shared Go2 plumbing for every script: connection (--mode/--ip/.env), sport
+calls, obstacle avoidance (--avoid flag), velocity routing, the single video
+frame pump, optional lidar stream, raw-terminal keyboard.
 
 Velocity routing (see drive()):
   avoidance OFF (or unknown)  -> sport Move, api 1008 on rt/api/sport/request
@@ -29,7 +30,6 @@ from unitree_webrtc_connect import (
     WebRTCConnectionMethod,
 )
 from unitree_webrtc_connect.constants import (
-    DATA_CHANNEL_TYPE,
     OBSTACLES_AVOID_API,
     RTC_TOPIC,
     SPORT_CMD,
@@ -44,8 +44,9 @@ SPORT_RATE_HZ = 10              # sport Move / avoid-api Move publish rate
 JOYSTICK_RATE_HZ = 50           # obstacles_avoid example publishes at 50 Hz
 CONNECT_TIMEOUT_S = 30
 REQUEST_TIMEOUT_S = 5
-MAX_SPEED = 1.0                 # m/s hard cap (my sanity limit)
-MAX_YAW = 1.5                   # rad/s hard cap (my sanity limit)
+PUMP_STOP_S = 2.0               # wait this long for the frame pump to exit on close
+# No speed caps here: callers pass their own SPEED/YAW. The only clamp left is
+# the joystick path's [-1, 1], which is the physical stick range, not a cap.
 # ─────────────────────────────────────────────────────────────────────
 
 SPORT_TOPIC = RTC_TOPIC["SPORT_MOD"]
@@ -57,6 +58,10 @@ class QuitRequested(Exception):
     pass
 
 
+class RequestTimeout(asyncio.TimeoutError):
+    """A request/response call got no reply. str() names the request."""
+
+
 class ConnectFailed(Exception):
     def __init__(self, tag, detail, hint):
         super().__init__(f"ERROR {tag}: {detail}\n  -> {hint}")
@@ -64,6 +69,16 @@ class ConnectFailed(Exception):
 
 def clamp(v, lim):
     return max(-lim, min(lim, v))
+
+
+def avoid_requested():
+    """True if --avoid is on the command line. Obstacle avoidance is OFF by
+    default; scripts never refuse to start over it."""
+    import argparse
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--avoid", action="store_true")
+    args, _ = p.parse_known_args()
+    return args.avoid
 
 
 def conn_target():
@@ -104,6 +119,9 @@ class Robot:
         self.frame = None               # latest av.VideoFrame
         self.frame_t = None             # wall-clock time it arrived
         self.frames = 0                 # frames received this connection
+        self._pump_task = None          # our own task reading the video track
+        self._pump_stop = False
+        self.lidar_cb = None            # set by start_lidar()
 
     # ── plumbing ────────────────────────────────────────────────────
     async def until_quit(self, coro, timeout):
@@ -158,10 +176,70 @@ class Robot:
         self.conn.video.add_track_callback(self._frame_pump)
 
     async def _frame_pump(self, track):
-        while True:
-            self.frame = await track.recv()
-            self.frame_t = time.time()
-            self.frames += 1
+        """The library's video callback. It must not return while the track is
+        live (later callbacks never run anyway), so it hands the read loop to a
+        task we own and waits for it. close() stops that task and awaits it
+        BEFORE the peer connection closes; previously the loop was still
+        inside track.recv() when pc.close() ran, the library logged
+        "Error in callback Robot._frame_pump", and the teardown didn't finish
+        cleanly."""
+        self._pump_task = asyncio.ensure_future(self._pump_loop(track))
+        try:
+            await asyncio.wait({self._pump_task})    # never raises on the child
+        except asyncio.CancelledError:
+            self._pump_task.cancel()                 # library tore the track down
+
+    async def _pump_loop(self, track):
+        try:
+            while not self._pump_stop:
+                self.frame = await track.recv()
+                self.frame_t = time.time()
+                self.frames += 1
+        except (Exception, asyncio.CancelledError):
+            return              # stopped by close(), or the track ended
+
+    async def stop_pump(self):
+        """Stop the frame pump and wait for it to exit. Safe to call twice."""
+        self._pump_stop = True
+        task = self._pump_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=PUMP_STOP_S)
+
+    async def close(self):
+        """Read-only teardown (no StopMove): video off, pump stopped and
+        awaited, then the peer connection closed. Every script ends here."""
+        if self.conn is None:
+            return
+        if self.connected:
+            try:
+                self.conn.video.switchVideoChannel(False)
+            except Exception:
+                pass
+        await self.stop_pump()
+        try:
+            await self.conn.disconnect()
+        except Exception as e:
+            print(f"disconnect: {type(e).__name__}: {e}")
+
+    def start_lidar(self, callback):
+        """Lidar voxel map on, decoded with the native (numpy) decoder.
+        callback(points Nx3 ndarray in the odom frame, meta dict). Same
+        sequence as sensors_probe.py / the library's lidar_stream example."""
+        self.lidar_cb = callback
+        dc = self.conn.datachannel
+        asyncio.ensure_future(dc.disableTrafficSaving(True))
+        dc.set_decoder(decoder_type="native")
+        dc.pub_sub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
+
+        def on_lidar(message):
+            try:
+                d = message["data"]
+                pts = d["data"]["points"]
+                callback(pts, {k: d.get(k) for k in ("frame_id", "origin", "resolution", "stamp")})
+            except Exception:
+                pass
+        self.subscribe(RTC_TOPIC["ULIDAR_ARRAY"], on_lidar)
 
     async def start_video(self, warmup_s=8.0):
         """Turn the video channel on and wait up to warmup_s for frames.
@@ -179,10 +257,13 @@ class Robot:
         if parameter is not None:
             payload["parameter"] = parameter
         coro = self.conn.datachannel.pub_sub.publish_request_new(topic, payload)
-        if interruptible:
-            resp = await self.until_quit(coro, timeout)
-        else:
-            resp = await asyncio.wait_for(coro, timeout)
+        try:
+            if interruptible:
+                resp = await self.until_quit(coro, timeout)
+            else:
+                resp = await asyncio.wait_for(coro, timeout)
+        except asyncio.TimeoutError:
+            raise RequestTimeout(f"{topic} api {api_id} - no reply within {timeout}s") from None
         return status_code(resp), resp.get("data", {}).get("data", "")
 
     def _noreply(self, topic, api_id, parameter):
@@ -232,6 +313,21 @@ class Robot:
                 pass
         return None
 
+    async def apply_avoid(self, want: bool):
+        """Put avoidance in the requested state at startup and return a status
+        line. Never refuses: if the service doesn't answer, say so and carry
+        on (the drive path falls back to sport Move when the state is unknown)."""
+        try:
+            state, code = await self.set_avoid(want)
+        except asyncio.TimeoutError as e:
+            self.avoid_on = None
+            return (f"AVOID {'ON' if want else 'OFF'} requested - NO REPLY ({e}); continuing, "
+                    f"path {self.path_name()}")
+        ok = state is want
+        return (f"AVOID {'ON' if state else ('OFF' if state is False else '?')}"
+                f"{'' if ok else f' (asked {want}, code {code}) - continuing anyway'}"
+                f"  (path {self.path_name()})")
+
     async def set_avoid(self, enable: bool):
         """Switch avoidance, then read it back. Returns (state, set_code)."""
         code, _ = await self.request(AVOID_TOPIC, OBSTACLES_AVOID_API["SWITCH_SET"],
@@ -266,14 +362,16 @@ class Robot:
 
     def drive(self, x, y, z):
         """x fwd m/s, y left m/s, z yaw-left rad/s; routed per avoidance state."""
-        x, y, z = clamp(x, MAX_SPEED), clamp(y, MAX_SPEED), clamp(z, MAX_YAW)
         path = self.path_name()
         if path == "avoid-joystick":
-            # obstacles_avoid example: ly+ = forward, lx+ = strafe right,
-            # rx+ = turn left. Stick deflection, clamped to [-1, 1].
+            # ly+ = forward, lx+ = strafe right (obstacles_avoid example).
+            # rx+ = turn RIGHT on this dog - measured 2026-11-13 from IMU yaw
+            # vs odometry over 23 turns; the example's "rx+ = turn left"
+            # label is wrong. z is yaw-left, so rx = -z.
+            # Stick deflection, clamped to [-1, 1].
             self.conn.datachannel.pub_sub.publish_without_callback(JOY_TOPIC, {
                 "lx": clamp(-y, 1.0), "ly": clamp(x, 1.0),
-                "rx": clamp(z, 1.0), "ry": 0.0, "keys": 0})
+                "rx": clamp(-z, 1.0), "ry": 0.0, "keys": 0})
         elif path == "avoid-api":
             self._noreply(AVOID_TOPIC, OBSTACLES_AVOID_API["MOVE"],
                           {"x": x, "y": y, "yaw": z, "mode": 0})
@@ -298,7 +396,7 @@ class Robot:
                 await self.set_api_control(False)
             except Exception:
                 pass
-        await self.conn.disconnect()
+        await self.close()
 
 
 # ─── keyboard ────────────────────────────────────────────────────────
@@ -340,6 +438,39 @@ class RawTerminal:
         return False
 
 
+async def ask_number(prompt, keys, quit_event):
+    """Read a number typed in the raw terminal: digits and '.', Backspace,
+    Enter. `keys` is an asyncio.Queue of read_keys() tokens. Returns a float,
+    or None for Enter on an empty line. ESC/Ctrl+C -> QuitRequested."""
+    buf = ""
+    sys.stdout.write(f"\r\033[K{prompt}")
+    sys.stdout.flush()
+    while True:
+        get = asyncio.ensure_future(keys.get())
+        stop = asyncio.ensure_future(quit_event.wait())
+        await asyncio.wait({get, stop}, return_when=asyncio.FIRST_COMPLETED)
+        stop.cancel()
+        if quit_event.is_set():
+            get.cancel()
+            raise QuitRequested()
+        k = get.result()
+        if k in ("\n", "\r"):
+            sys.stdout.write("\n")
+            try:
+                return float(buf) if buf else None
+            except ValueError:
+                buf = ""
+                sys.stdout.write(f"not a number - {prompt}")
+                sys.stdout.flush()
+                continue
+        if k in ("\x7f", "\x08"):
+            buf = buf[:-1]
+        elif len(k) == 1 and (k.isdigit() or k == "."):
+            buf += k
+        sys.stdout.write(f"\r\033[K{prompt}{buf}")
+        sys.stdout.flush()
+
+
 def install_quit_handlers(loop, quit_event):
     import signal
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -356,7 +487,3 @@ def run_app(coro_factory):
             rc = 130
     sys.exit(rc)
 
-
-__all__ = ["Robot", "QuitRequested", "ConnectFailed", "read_keys", "run_app",
-           "install_quit_handlers", "clamp", "DATA_CHANNEL_TYPE", "RTC_TOPIC",
-           "SPORT_CMD", "SPORT_CMD_MCF"]

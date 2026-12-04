@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 unitree_webrtc_connect/
 plan.json
+models/*.pt

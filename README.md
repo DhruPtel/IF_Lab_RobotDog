@@ -41,14 +41,14 @@ Getting the network right was the hardest part of this project.
 
 - The dog broadcasts a `GO2-xxxx` Wi-Fi network. The laptop joins it, and the dog is always at `192.168.12.1`.
 - It works anywhere, with no other network needed.
-- **The laptop loses internet while joined, so there are no Claude API calls.** Fine for `drive.py`, `wander.py`, `four_moves.py` and the probe. Useless for the LLM scripts.
+- **The laptop loses internet while joined, so there are no Claude API calls.** Fine for `drive.py`, `four_moves.py` and the probe/check/ready scripts. Useless for `agent.py`.
 - The hotspot password rotates and is set in the Unitree app.
 - Run with `./run.sh <cmd> --mode ap`, or set `UNITREE_MODE=ap` in `.env`.
 
 ### STA mode — the dog and the laptop both join a third network
 
 - You need a network that **allows device-to-device traffic.** Campus and enterprise Wi-Fi usually has **client isolation** and blocks it. On campus Wi-Fi we never reached the dog.
-- **A phone hotspot works and keeps internet**, so the LLM scripts can run. This is our working setup. Two catches:
+- **A phone hotspot works and keeps internet**, so `agent.py` can run. This is our working setup. Two catches:
   - The dog's DHCP address **changes between sessions.** Re-find it each time (see [Setup](#setup-from-scratch), step 7).
   - **Multicast discovery** (finding the dog by serial number) **didn't work on the phone hotspot**, so connect by IP.
 - Set `UNITREE_MODE=sta` and `UNITREE_IP=<dog's address>` in `.env`, or pass `--mode sta --ip <addr>`.
@@ -73,12 +73,17 @@ Each of these cost hours. Most are already handled in code; they're listed so no
 | **Brotli < 1.2.0 in the venv** | *Every* Anthropic API call fails with `APIConnectionError`. The real cause, hidden in `__cause__`, is `TypeError: process() takes no keyword arguments`: the HTTP client (`httpx2`) can't decompress the API's brotli responses. | `pip install -U "brotli>=1.2.0"` |
 | **IPv6 to `api.anthropic.com` hangs on an iPhone hotspot** | API calls work but take 30–40 s each | `llm.py` forces IPv4 (`local_address="0.0.0.0"`). Calls take about 1 s. |
 | **Only the first video callback ever gets frames** | `look()` returns "no frame" although the video channel is "on" | The driver hands the video track to registered callbacks one after another, and each loops forever. `robot.py` registers **one** frame pump right after connecting, and everything reads `robot.frame`. Don't call `add_track_callback` anywhere else. |
-| **The dog's video service stops sending** | The track is offered and the channel switched on, but **zero** video packets arrive, even in `sensors_probe.py` | Power-cycle the dog. The LLM scripts refuse to run blind (`REQUIRE_CAMERA = True`). |
+| **The dog's video service stops sending** | The track is offered and the channel switched on, but **zero** video packets arrive, even in `sensors_probe.py` | Power-cycle the dog. `agent.py` refuses to run blind (`REQUIRE_CAMERA = True`). |
+| **The obstacle-avoidance service stops answering** | Requests to `rt/api/obstacles_avoid/request` get no reply (scripts print `AVOID ... NO REPLY` and carry on with avoidance treated as off). Sport commands, telemetry and camera still work. `rt/multiplestate` loses its `obstaclesAvoidSwitch` / `speedLevel` / `bodyHeight` fields, and `range_obstacle` reads all zeros. | Power-cycle the dog. `./run.sh check` tests for this. |
+| **Telemetry freezes mid-run** | IMU and odometry stop updating; turns report exactly the requested angle (timed fallback), and every `pose()` says 0.00 m. The agent read this as "blocked in every direction" and quit. | `nav.py` now treats IMU/odometry silent for more than 3 s as fatal: a `TELEMETRY LOST - STOPPING THE DOG` banner, StopMove, exit code 3. Scripts also refuse to start without telemetry. |
 | **H264 decode warnings at startup** | Decoder errors and warnings scroll by on connect | Normal: the decoder is waiting for a keyframe. |
-| **Joystick yaw sign** | Every turn on the avoidance path went the **opposite** way: +90 asked, −86 measured, consistently over 23 turns | On this dog, `rt/wirelesscontroller` `rx+` turns **right**. The driver example labels it "turn left". Confirmed from IMU heading vs. odometry travel direction. Fixed in `robot.py` (`rx = -z`), and `nav.turn_by` now aborts a turn that goes 20° the wrong way. *The fix has not been run on the dog yet.* |
+| **Joystick yaw sign** | Every turn on the avoidance path went the **opposite** way: +90 asked, −86 measured, consistently over 23 turns | On this dog, `rt/wirelesscontroller` `rx+` turns **right**. The driver example labels it "turn left". Confirmed from IMU heading vs. odometry travel direction. Fixed in `robot.py` (`rx = -z`), and `nav.turn_by` now aborts a turn that goes 20° the wrong way. Confirmed on the dog on 2026-11-15: +90 asked gave +86 measured. |
 | **With obstacle avoidance ON, speeds aren't m/s** | "0.3" is slow, and turns don't match rad/s | On the avoidance path, motion is sent as simulated joystick input (`rt/wirelesscontroller`), so values are **stick deflection (−1..1)**, scaled by the dog's speed level. Turns are closed-loop on IMU yaw instead of timed. |
 | **Obstacle avoidance holds the dog** | A move that "succeeds" but covers about 0 m | Avoidance stopped him short of a chair: distance from home 0.80 → 0.81 → 0.82 → 0.83 m over four bursts. `agent.py`'s `pose()` reports distance moved since the last call, so the model can tell it's blocked. Whether avoidance also clamps motion in open space is untested; `avoid_test.py` measures it. |
-| **API failures are fatal by design** | — | Every LLM script makes a tiny preflight call **before the dog stands**. Any API error prints a `!! API FAILURE - STOPPING THE DOG` banner, sends StopMove and exits with code 2. Nothing falls back to moving blind. |
+| **`Error in callback Robot._frame_pump` at exit, next connect fails for 30–60 s** | Logged by the driver as the peer closed while the frame pump was still inside `track.recv()` | `robot.py` now runs the pump as its own task; `Robot.close()` switches video off, cancels the pump and **awaits it before `pc.close()`**. Every script exits through `close()` (fake-tested; confirm on the dog that the next connect works after ~20 s). |
+| **One callback per topic** | A second `subscribe()` to a topic silently replaces the first callback: subscribe to `rt/lf/sportmodestate` from a recorder and `nav.py` stops getting IMU (turns and the telemetry-loss stop break) | The driver's `pub_sub.subscriptions` is a plain dict. Anything else that needs sportmodestate hooks `Nav.state_tap` instead of subscribing (`feed.py` does this for IMU recording). |
+| **Rerun on WSL** | The native viewer has no window | `viz.py` serves the **web** viewer: open the printed `http://localhost:9090/?url=...` in a Windows browser (mirrored networking forwards localhost). |
+| **API failures are fatal by design** | — | `agent.py` makes a tiny preflight call **before the dog stands**. Any API error prints a `!! API FAILURE - STOPPING THE DOG` banner, sends StopMove and exits with code 2. Nothing falls back to moving blind. |
 | **Haiku 5.5 history-editing check** | Possible 400s once old images are pruned from the conversation | `agent.py` sends `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` (beta `thinking-binding-controls-2026-08-01`), so the API drops invalidated older thinking blocks instead of failing. |
 | **Unitree cloud login is bot-protected** | `get_key.py` gets an HTML challenge page (`EO_Bot_Ssid`) instead of JSON | Not worked around. Our dog connected without an AES key; see Setup, step 6. |
 
@@ -138,15 +143,22 @@ Assumes a fresh Ubuntu 24.04 machine (native or WSL2 with mirrored networking).
    git clone https://github.com/legion1581/unitree_webrtc_connect.git
    pip install ./unitree_webrtc_connect
    ```
-4. **Python dependencies for the LLM scripts.** The Brotli pin matters; see [Known traps](#known-traps):
+4. **Python dependencies for `agent.py`.** The Brotli pin matters; see [Known traps](#known-traps). `rerun-sdk` is only for `--viz` / `./run.sh viz` (0.43.2 tested):
    ```bash
-   pip install anthropic "brotli>=1.2.0" pillow
+   pip install anthropic "brotli>=1.2.0" pillow rerun-sdk
+   ```
+   **Object detection** (`vision.py`, the agent's `objects()` tool and the viewer overlay). Install torch from the CPU index first, or ultralytics pulls ~2 GB of CUDA. Then fetch the weights once, while you have internet; after that detection runs offline (AP mode). Tested: torch 2.15.0+cpu, ultralytics 8.4.226.
+   ```bash
+   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+   pip install ultralytics
+   mkdir -p models && (cd models && python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')")
+   # models/yolov8n.pt, 6.5 MB, sha256 f59b3d83...c83b36 (gitignored)
    ```
 5. **Create `.env`** in the repo root (it's gitignored). Names only; fill in your own values:
    ```bash
    UNITREE_MODE=sta            # sta (shared network) or ap (dog's hotspot)
    UNITREE_IP=                 # dog's address on the shared network; sta mode only
-   ANTHROPIC_API_KEY=          # for agent.py, explore.py, hallway.py, agent_live.py
+   ANTHROPIC_API_KEY=          # for agent.py
    UNITREE_AES_128_KEY=        # only if the dog demands it (see step 6)
 
    # only for get_key.py (step 6); the script deletes UNITREE_PASSWORD after use
@@ -168,11 +180,12 @@ Assumes a fresh Ubuntu 24.04 machine (native or WSL2 with mirrored networking).
      nmap -p 9991 --open <your-subnet>/24
      ```
    Put the address in `UNITREE_IP`. It changes between sessions on a phone hotspot.
-8. **Verify before anything moves.** The probe is read-only. It connects, listens for 10 s, prints the [sensor table](#sensors-available) and disconnects:
+8. **Verify before anything moves.** After a power cycle, start with `./run.sh ready` and wait for `READY`. Then both checks below are read-only:
    ```bash
-   ./run.sh probe
+   ./run.sh check    # request replies (sport, motion mode, obstacle avoidance) + telemetry + camera
+   ./run.sh probe    # every sensor topic and its rate
    ```
-   You want `YES` on every row, including the camera. If the camera row says `no`, power-cycle the dog.
+   You want `ALL PASS` from `check` and `YES` on every probe row. An obstacle-avoidance FAIL or a camera `no` both mean: power-cycle the dog and check again.
 9. **First motion.** Clear the floor, hold the remote, then try `./run.sh four` (about 10 s of small random moves) or `./run.sh` (keyboard driving).
 
 `RUNBOOK.md` has the operator procedure and a table of every error message.
@@ -181,26 +194,35 @@ Assumes a fresh Ubuntu 24.04 machine (native or WSL2 with mirrored networking).
 
 ## Where to look
 
-"On the dog" means it has actually been run on the real Go2. "Fake-tested" means it has only been run against a simulated dog (and, for the LLM scripts, sometimes the real Claude API).
+"On the dog" means it has actually been run on the real Go2. "Fake-tested" means it has only been run against a simulated dog (and, for `agent.py`, sometimes the real Claude API).
 
 | File | What it does | When you'd run it | Status |
 |---|---|---|---|
 | `robot.py` | Shared core: connection (`--mode`/`--ip`/`.env`), sport commands, obstacle-avoidance switch, velocity routing (sport Move vs. joystick), the single video frame pump, raw-terminal and ESC handling | Imported by everything | **Current.** Used in every on-dog run. |
-| `nav.py` | IMU heading (degrees clockwise from start), closed-loop turns, timed driving, odometry pose, latest frame → 640 px JPEG | Imported by agent, explore, hallway, avoid_test | **Current.** The yaw-sign fix is not yet run on the dog. |
-| `llm.py` | One Claude client: key from `.env`, IPv4 only, no retries, preflight check, fatal-error banner | Imported by the LLM scripts | **Current** |
-| `agent.py` | **The main thing.** Goal on the command line; `claude-haiku-5-5` drives through the tools `look(turn_first?)`, `move`, `turn`, `pose`, `trick`, `finish`. Up to 150 steps, only the last 3 frames kept in history. | `./run.sh agent "your goal"` | **Current.** On the dog: one 43-step run, camera working, turns inverted (since fixed). |
-| `drive.py` | Keyboard teleop: W/S/A/D/Q/E, SPACE stop, B avoidance toggle, +/− speed, R TrotRun, L speed level, U/I/O tricks | `./run.sh` | **Current.** On the dog (driving). |
+| `nav.py` | IMU heading (degrees clockwise from start), closed-loop turns, timed driving, odometry pose (+ full 3D pose for viz), latest frame → 640 px JPEG | Imported by agent, avoid_test | **Current.** |
+| `llm.py` | One Claude client: key from `.env`, IPv4 only, no retries, preflight check, fatal-error banner | Imported by agent.py | **Current** |
+| `agent.py` | **The main thing.** Goal on the command line; `claude-haiku-5-5` drives through the tools `look(turn_first?)`, `move`, `turn`, `pose`, `range_at`, `ranges`, `nearest_obstacle`, `gap_width`, `objects` (once the FOV is measured), `trick`, `finish`. The lidar starts with `--map`/`--viz`, or on the first tool call that needs a distance. With `--viz`, detections are drawn on the camera ("chair 1.4 m"). Up to 150 steps, only the last 3 frames kept in history. | `./run.sh agent "your goal"` | **Current.** On the dog: a 43-step run on 2026-11-13 with inverted turns, and a 28-step run on 2026-11-15 with turns in the right direction, which ended when telemetry froze (now fatal). |
+| `viz.py` | Rerun **browser** viewer: camera, lidar voxels accumulated in the odom frame, a **2D occupancy grid** beside the 3D view, dog pose/heading, the agent's reasoning and actions on one timeline. Live via `agent.py --viz` / `record.py --viz`, or replay any `runs/*-agent.jsonl` / `*-record.jsonl` (`--export` writes the map) | `./run.sh agent --viz "goal"`; `./run.sh viz runs/<ts>-agent.jsonl` | **New.** Fake-tested; replay tested on the real 11-13 and 11-15 logs. Not yet on the dog. |
+| `record.py` | **Read-only** recorder for the drift test: you drive with the physical remote, it records camera/lidar/pose/IMU, **probes the dog's own SLAM/grid-map topics** (`rt/uslam/*`, `rt/mapping/grid_map`, `rt/lio_sam_ros2/...`, `rt/qt_*`), and at the end prints the drift readout, a connection report (did the WebRTC session survive the remote?) and exports the map. Sends no motion, stand or StopMove | `./run.sh record [--viz] [--seconds N]` | **New.** Fake-tested only. |
+| `mapping.py` | No-SLAM map building: voxel accumulation, 2D occupancy grid, drift tracker (path vs straight-line displacement), map export (PLY + PNG + JSON) | Imported by viz, feed, agent, record | **New.** Fake-tested. |
+| `ranging.py` | Lidar distances for the agent: `range_at`, `ranges` (synthetic 360° scan), `nearest_obstacle`, `clearance`, `gap_width`, measured on the latest lidar window (≈3 m range) and the current pose. Body size, obstacle band and gap probe distance are constants at the top. `python ranging.py` checks every function against a synthetic room | Imported by agent | **New.** Synthetic-room and fake-dog tested; not yet on the dog. |
+| `vision.py` | `objects()`: YOLOv8n detections on the latest frame; box centre → bearing via the measured camera FOV, lidar sector → distance. Things only (COCO has no door or wall; gaps are `gap_width()`). Offline, no `llm.py`. Bearings go through the calibrated lens model (`vision.Camera`, from `./run.sh camcal`), which is **missing until camcal has been run**; until then the agent isn't offered `objects()`. `python vision.py` checks the geometry | Imported by agent, feed (overlay), viz (`--detect`) | **New.** Synthetic-room, recorded-frame and fake-dog tested; not on the dog. |
+| `camcal.py` | Checkerboard camera calibration: focal length **and** lens distortion (standard and fisheye models, keeps the better one), RMS error, true HFOV, column → bearing table → `models/camera_calib.json`. Read-only. `--make-board`, `--from <folder>` | `./run.sh camcal`, once | **New.** Synthetic test: a rendered fisheye lens with a true HFOV of 126.4° was recovered as 126.1°, with bearings within 0.26° across the frame. |
+| `fov.py` | Superseded cross-check: FOV from IMU-measured turns + ORB feature matches. Biased low in a room by parallax (read 71° on the dog). **Moves the dog** | `./run.sh fov` | Superseded by camcal. |
+| `turntest.py` | Turn accuracy: a sequence of turns through `nav.turn_by` (closed loop via `nav.turn_to`: learns the minimum yaw command, coast/spring-back and pulse gain; small errors corrected with timed pulses), asked vs settled IMU heading, per-turn traces in the log. **Turns in place** | `./run.sh turntest [--turns ...]` | **New.** Fake-tested with a dead band, lag and spring-back: worst 1.6°. On the dog with the first version: undershot, mean 4.4°. |
+| `speedcal.py` | Speed calibration: forward trials of T s, odometry + typed tape distance, fit of the real speed vs. the commanded 0.3. **Moves the dog** | `./run.sh speedcal` | **New.** Fake-tested. |
+| `camdist.py` | Camera-only distance experiment: YOLO target's floor-contact row → distance (`vision.ground_distance`), camera tilt fitted from taped trials, leave-one-out error; lidar alongside if up. Stands, no walking | `./run.sh camdist --height 0.XX` | **New.** Geometry round-trip and fake-tested. |
+| `ranges.py` | **Read-only.** The dog's `range_obstacle` (r0..r3) next to our `range_at` at 0/90/180/270° (10° and 90° sectors), once a second. To settle the field order and compare | `./run.sh ranges` | **New.** Fake-tested. |
+| `feed.py` | Live sensor plumbing without Rerun: `Recorder` (the `.sensors/` sidecar) and `LiveFeed` (pose/camera/lidar into drift tracker, map, recorder, viewer) | Imported by agent, record | **New.** Fake-tested. |
+| `drive.py` | Keyboard teleop: W/S/A/D/Q/E, SPACE stop, B avoidance toggle, +/− speed, R TrotRun, L speed level, U/I/O tricks, **1-4 turn to heading 0/90/180/270, [ ] exact 90° turns (`nav.turn_to`), M lidar sweep, N nearest obstacle** | `./run.sh` | **Current.** On the dog (driving). |
+| `ready.py` | Blocks after a power cycle until every subsystem passes in one attempt (signaling, data channel, sport, motion mode, avoidance service, telemetry, camera, lidar). One in-place status line, retries every 15 s, backs off on 429, 10-minute limit. After a pass it waits 25 s so the next connect isn't refused (429), then prints READY. Read-only (switches the lidar stream on). | `./run.sh ready`, after every power cycle | **Current.** Fake-tested. On the dog only while it was unreachable. |
+| `health_check.py` | Read-only health check: request/response from sport, motion switcher and obstacle avoidance, telemetry rates, camera; one PASS/FAIL line each | `./run.sh check`, at the start of every session | **Current.** On the dog. |
 | `sensors_probe.py` | Read-only check of lidar, odometry, state topics and camera | `./run.sh probe`, before any session | **Current.** On the dog. |
-| `avoid_test.py` | Four 1.5 s forward trials (avoidance off/on × sport Move/joystick/avoid-API), measured with odometry | `./run.sh avoidtest`, to see whether avoidance clamps motion | **Current.** Fake-tested only. |
+| `avoid_test.py` | Four 1.5 s forward trials (avoidance off/on × sport Move/joystick/avoid-API), measured with odometry. `--doorway`: three trials from one start mark in front of a doorway (ON joystick / OFF joystick / OFF sport Move), operator re-places him between trials, logs `range_obstacle` minima | `./run.sh avoidtest [--doorway]` | **Current.** Fake-tested only. |
 | `four_moves.py` | Smoke test: 4 random moves, 1.5 s each | `./run.sh four`, first motion of a session | **Current.** Fake-tested only. |
-| `wander.py` | Dumb autonomy: walk forward and turn randomly on a timer or when stalled; refuses to run without avoidance | `./run.sh wander` | Proof of concept. Fake-tested only. |
-| `explore.py` | Scan 4 headings, Claude picks the most open one, walk; ×3 | `./run.sh explore` | Earlier proof of concept, kept for reference. Fake-tested only. |
-| `hallway.py` | Camera-guided walk to the end of a hallway, 180° turn, walk back to the start | `./run.sh hallway` | Earlier proof of concept, kept for reference. On the dog **while the API was broken**: it only ever walked forward on fallbacks, so its LLM decisions have never run on the dog. |
-| `agent_live.py` | One JSON action per API call (no tools), optional `--vision` | `./run.sh live` | Earlier proof of concept, kept for reference. Fake-tested only. |
 | `get_key.py` | Fetches serial and AES key from Unitree's cloud | Only if the dog demands a key | Blocked by the cloud's bot check when tried |
-| `connect.py`, `connect_test.py`, `ap_test.py` | Early connect/disconnect tests (no motion) | Debugging connectivity | Superseded by `robot.py`. Kept for reference. |
 | `envfile.py` | Tiny `.env` reader/writer | Imported | Current |
-| `run.sh` | Activates the venv and runs a script: `drive` (default), `agent`, `probe`, `four`, `wander`, `explore`, `hallway`, `live`, `avoidtest`. Extra args pass through. Restores the terminal on exit. | Always | Current |
+| `run.sh` | Activates the venv and runs a script: `drive` (default), `agent`, `record`, `ready`, `check`, `probe`, `viz`, `four`, `avoidtest`, `ranges`, `camcal`, `fov`, `speedcal`, `camdist`. Extra args pass through. Restores the terminal on exit. | Always | Current |
 | `RUNBOOK.md` | Operator procedure, every key, every error message and its fix, how to recover a stuck terminal | Before and during a session | Current |
 | `NOTES.md` | Field notes | — | — |
 
@@ -208,24 +230,28 @@ Assumes a fresh Ubuntu 24.04 machine (native or WSL2 with mirrored networking).
 
 ## Logs
 
-Every run writes one JSON object per line to `runs/<YYYYMMDD-HHMMSS>-<script>.jsonl`. **`runs/` and `.env` are gitignored.** Camera images are **not** stored in the logs, only flagged.
+Every run writes one JSON object per line to `runs/<YYYYMMDD-HHMMSS>-<script>.jsonl`. **`runs/` and `.env` are gitignored.** Camera images are **not** stored in the decision log, only flagged. With `--viz` or `--map` (and always for `record`), camera/lidar/pose/IMU go to a `runs/<ts>-<script>.sensors/` folder for replay, and the map is exported to `runs/<ts>-<script>.map/` at the end. Every agent and record run ends with a printed **drift readout**.
 
 ### `*-agent.jsonl` (agent.py)
 
 | Row | Fields |
 |---|---|
-| start | `t`, `event: "start"`, `goal`, `model`, `start_pos` ([x, y] metres, odometry frame) |
-| one per model call | `t`; `step` (1…150); `stop_reason` (`tool_use`, `end_turn`, …); `text` (the model's visible reasoning for this step); `usage.in` / `usage.out` (tokens); `images_in_history` (≤ 3); `pruned_now` (frames turned into placeholders before this call); `thinking_dropped` (older thinking blocks the API dropped after pruning); `calls` (list of `{tool, input, result, image}`); `pose` / `pose_after` ([x, y] before and after the tools ran); `heading_deg` (clockwise from the start heading) |
+| start | `t`, `event: "start"`, `goal`, `model`, `start_pos` ([x, y] metres, odometry frame), `avoid`, `path`, `speed`, `viz`, `map` |
+| one per model call | `t`; `step` (1…150); `stop_reason` (`tool_use`, `end_turn`, …); `text` (the model's visible reasoning for this step); `usage.in` / `usage.out` (tokens); `images_in_history` (≤ 3); `pruned_now` (frames turned into placeholders before this call); `thinking_dropped` (older thinking blocks the API dropped after pruning); `calls` (list of `{tool, input, result, image}`); `pose` / `pose_after` ([x, y] before and after the tools ran); `heading_deg` (clockwise from the start heading); `yaw_rad` (absolute IMU yaw, CCW) and `t_response` (when the model answered) in newer logs |
+| objects | `t`, `event: "objects"`, `objects` (label, `bearing_deg` + = left, `distance_m`, `confidence`, `box`, `camera_bearing_deg`), `pose`, `heading_deg`. One per `objects()` call |
+| ranges | `t`, `event: "ranges"`, `step_deg`, `ours_right_positive` ({bearing: metres or null}, positive = right), `dog` (the dog's own `range_obstacle` [4 floats, order undocumented] and its age in s, or null), `pose`. One per `ranges()` call, for comparing our lidar numbers with the dog's |
 | end | `t`, `event: "end"`, `why` (`finish: <reason>`, `step limit (150)`, `ESC / Ctrl+C`, or `API FAILURE: …`) |
+| summary | `t`, `event: "summary"`, `drift` (see below), `map` (export line or null), written after StopMove |
 
 ### Other scripts
 
 | Log | Fields |
 |---|---|
-| `*-explore.jsonl` | `t`, `iteration`, `model`, `frames` (`heading`, `t`, `actual_heading`, `had_image` per scan stop), `raw` (the model's reply verbatim), `stop_reason`, `fallback` (error text if the reply wasn't usable JSON, else null), `executed` (`heading`, `walk_s`, `turned_deg`, `turn_mode`) |
-| `*-hallway.jsonl` | `t`, `leg` (OUT/RET), `burst`, `model`, `frame_t`, `raw`, `stop_reason`, `fallback`, `executed` (`action`, `walk_s`, `adjust_deg`, `drift_fix_deg`), `heading_deg`, `yaw_rad`, `pose`, `dist_home_m` |
-| `*.jsonl` from `agent_live.py` | `t`, `vision`, `raw` |
-| `*-avoidtest.jsonl` | `t`, `trial`, `desc`, `seconds`, `value`, `dist_m`, `speed_mps`, `yaw_change_deg`, `avoid_on`, `p0`, `p1` |
+| `*-avoidtest.jsonl` | `t`, `trial`, `desc`, `seconds`, `value`, `mode` (`open`/`doorway`), `range_obstacle_min_m` (per-direction minimum during the trial), `dist_m`, `speed_mps`, `yaw_change_deg`, `avoid_on`, `p0`, `p1` |
+| `*-record.jsonl` | `start` (`script`, `sensors`, `probe_topics`), `disconnect` (`at_s`) if the WebRTC session dropped, `end` (`why`, `drift`, `disconnects`, `stalls` [[start_s, length_s]], `recorded` counts, `map`, `held_s`, `probe` msg counts per topic) |
+| `*.sensors/` (`--viz`/`--map`, record) | `poses.jsonl` (`t` unix s, `p` xyz, `q` xyzw, `src` robot_pose/sportmodestate, ~10 Hz), `imu.jsonl` (`t`, `rpy`, `gyro`, `acc`, `q`, `range_obstacle`; every sportmodestate message, ~20 Hz), `cam/<unix ms>.jpg` (640 px, ~2 Hz), `lidar/<unix ms>.npz` (`k` int16 voxel indices, `res` metres, ~1 Hz; points = k × res, odom frame). Record only: `probe.json` (per topic `count`, `rate_hz`, `first_s`, `last_s`, `structure`) and `probe/<topic>.json` (+ `.bin` if binary): the first message |
+| `*.map/` | `cloud.ply` (binary PLY, float xyz + rgb by height, odom frame), `grid.png` (occupancy, ROS map_server values: 0 occupied, 254 free, 205 unknown; row 0 = max y), `map.json` (`cloud.voxel_resolution_m`, `grid.resolution`, `grid.origin` = odom x, y of the lower-left corner of the lower-left pixel, `floor_z`, `obstacle_band_m`, cell counts, `drift`) |
+| drift (in logs and `map.json`) | `start`/`end` {`x`, `y`, `yaw_deg`}, `path_m` (counted in ≥ 5 cm steps, so gait sway doesn't inflate it), `displacement_m` (straight line start → end), `displacement_pct_of_path`, `heading_change_deg`, `dx_m`, `dy_m`, `duration_s`, `samples`, `max_gap_s` |
 
 ---
 
@@ -234,6 +260,7 @@ Every run writes one JSON object per line to `runs/<YYYYMMDD-HHMMSS>-<script>.js
 - **An operator supervises every run**, standing near the dog with the **physical Unitree remote in hand. The remote is the real emergency stop.** ESC or Ctrl+C on the laptop sends StopMove and is the normal way to stop a script, but it depends on the laptop, the network and the WebRTC link all working.
 - **Clear the floor** before any motion, especially for autonomous scripts. People nearby should know the dog may move without warning.
 - **Rear blind spot:** the camera and lidar face forward, so the dog can't detect what is behind it. Backward motion isn't offered to the LLM, and the autonomous scripts only walk forward and turn in place. Backward is available only in `drive.py` (the S key), where you're watching.
-- **Conservative speeds:** default 0.3 (m/s on the sport path; stick deflection with avoidance on), with moves capped at 3 s per tool call and a hard cap of 1.0 m/s in `robot.py`. Running gaits (`drive.py` R and L) are for open space only.
-- **Obstacle avoidance on:** every autonomous and LLM script switches obstacle avoidance on at startup and **refuses to start** if the dog doesn't confirm it.
-- **Failure means stop:** API failures, a missing camera (LLM scripts) and lost robot replies all stop the dog. Nothing falls back to motion it can't justify.
+- **Speeds:** default 0.3 (m/s on the sport path; stick deflection with `--avoid`). `agent.py --speed` changes it. There are **no** duration, turn-angle or speed clamps any more (removed 2026-11-15, proof-of-concept choice): the agent asks for whatever it wants. Running gaits (`drive.py` R and L) are for open space only.
+- **Obstacle avoidance is OFF by default.** Every script takes `--avoid` to switch it on and never refuses to start over it (if the service doesn't answer, it says so and carries on). With avoidance off, **nothing stops the dog but the model and you**; the agent's system prompt says so.
+- **What still stops him:** ESC / Ctrl+C (StopMove, terminal restored), any API failure (StopMove, exit 2, no blind fallback), IMU/odometry silent > 3 s (StopMove, exit 3).
+- **Failure means stop:** API failures, a missing camera (agent.py), frozen IMU/odometry and unanswered robot requests all stop the dog. Nothing falls back to motion it can't justify.

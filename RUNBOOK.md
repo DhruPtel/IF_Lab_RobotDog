@@ -1,5 +1,8 @@
 # Go2 keyboard driving: runbook
 
+> **After any power cycle, run `./run.sh ready` and wait for `READY` before anything else.**
+> It's read-only: it never moves the dog. It retries every 15 s and shows one status line for the signaling port, data channel, sport reply, motion mode, obstacle-avoidance reply, telemetry rate, camera fps and lidar rate. Once all of them pass in the same attempt it waits 25 s (so your next command isn't refused with 429), prints `READY` and exits 0. After 10 minutes it exits non-zero, naming the checks that never came up. The dog can answer sport commands while its obstacle-avoidance service is down (seen on 2026-11-15), which is why `ready` still checks that service even though avoidance is now off by default.
+
 ## Before you start
 - Clear the floor, **especially behind him**. He doesn't see what's behind him (NOTES.md #1), so S drives backward blind.
 - Keep the physical remote in your hand. It's your real emergency stop.
@@ -28,15 +31,21 @@
    | W / S | forward / back (x, ±0.3 m/s) |
    | A / D | left / right (y, ±0.3 m/s) |
    | Q / E | turn left / right (yaw, ±0.6 rad/s) |
+   | 1 / 2 / 3 / 4 | turn to heading 0 / 90 / 180 / 270, the shortest way. Heading = degrees **clockwise from where he faced when drive started**, shown as `hdg` on the status line |
+   | [ / ] | turn exactly 90° left / right: closed loop on the IMU, slows near the target, settles, re-checks and corrects (up to 5 passes) to within ±1.5°. Prints each pass and the final error |
+   | M | how far is everything: lidar distance in 12 sectors of 30° from the body centre (+ = right; `-` = nothing in range; behind him is memory only, since the lidar faces forward) |
+   | N | nearest obstacle: distance, bearing left/right, and its absolute heading (so `1`-`4` or Q/E can point him at it) |
    | U | MoonWalk (api 1305) |
    | I | Pose on (api 1028, `{"data": true}`); press I again to leave it (StopMove) |
    | O | Dance1 (api 1022) |
-   | B | obstacle avoidance on/off (starts **ON**; the status line shows `[AVOID ON]`, `[AVOID OFF]` or `[AVOID ?]`) |
-   | + / − | drive speed up / down by 0.1 (min 0.1, max 1.0). Applies right away, even to a key you're holding. Shown as `spd` on the status line. |
+   | B | obstacle avoidance on/off (starts **OFF**, or ON with `./run.sh drive --avoid`; the status line shows `[AVOID ON]`, `[AVOID OFF]` or `[AVOID ?]`) |
+   | + / − | drive speed up / down by 0.1 (min 0.1, no ceiling; the joystick path saturates at 1.0). Applies right away, even to a key you're holding. Shown as `spd` on the status line. |
    | R | TrotRun on/off (api 1062, newer MCF firmware only). Shown as `RUN on/off`. |
    | L | cycle speed level −1 → 0 → 1 (api 1015). Shown as `lvl`. |
-   | SPACE | stop all (also leaves Pose) |
+   | SPACE | stop all (also leaves Pose, cancels a 1-4 / [ ] turn; any drive key cancels it too) |
    | ESC or Ctrl+C | StopMove, disconnect, quit |
+
+   M and N switch the lidar on at the first press (it waits up to 3 s for a scan); if the lidar service is down they say `lidar unavailable`, and a power-cycle fixes it. The exact-turn tuning (`EXACT_*` in `nav.py`) is a first guess: if turns oscillate around the target, raise `EXACT_LAG_S`; if he stalls short, `EXACT_MIN_Z` is too small (it is raised automatically, but starting closer saves time).
 
    While a trick or Pose is running, the stream of Move commands pauses so it doesn't cut the trick short. The status line shows `TRICK` or `POSE`. Any drive key or SPACE starts driving again. Drive keys are ignored while in Pose. A trick prints `-> code N` when the dog replies. A non-zero code means the dog rejected it, most likely because this firmware or mode doesn't support it.
 
@@ -50,51 +59,84 @@ Speeds and the hold timeout are at the top of `drive.py` (`SPEED`, `YAW`, `HOLD_
 - **Avoidance OFF or unknown:** commands go out as sport `Move` (api 1008, m/s, 10 Hz). Nothing in the library says avoidance filters this path, so treat it as unprotected.
 - **Alternative:** `AVOID_DRIVE_PATH = "api"` in `robot.py` switches to the avoidance service's own Move (api 1003, m/s), with a hand-over (api 1004) at start and exit. It's documented in the library's constants, but no library example uses it. Test it with the dog lifted or in open space before relying on it.
 
-## Wander (autonomous)
-```bash
-./run.sh wander
-```
-Turns avoidance ON. **It refuses to start if it can't confirm avoidance is on.** Then BalanceStand, and he walks forward at `FORWARD`. After 4–8 s, or when he's moved less than 10 cm in 2 s (stalled, probably because avoidance is holding him), he turns 45–180° in a random direction and carries on. Every decision prints one line. ESC or Ctrl+C stops him. He only walks forward and turns in place, so the blind spot behind him doesn't come into play. Settings are at the top of `wander.py`.
-
-`NO-ODOM` means no position updates are arriving, so stall detection is off and only the timer triggers turns. Avoidance still applies.
-
 ## Goal agent (tool use)
 ```bash
 ./run.sh agent "walk to the end of the hallway and come back"
+./run.sh agent --avoid "..."       # obstacle avoidance ON (default OFF)
+./run.sh agent --viz "..."         # live Rerun viewer in the browser + sensor recording + map
+./run.sh agent --map "..."         # sensor recording + map export, no viewer
+./run.sh agent --speed 0.5 "..."   # move speed (m/s; stick deflection with --avoid)
 ```
-`claude-haiku-5-5` decides every action through the tools look(turn_first?), move(forward/left/right, 0.5–3 s), turn(±180°), pose(), trick(hello/dance/stretch/sit/stand) and finish(reason). look(turn_first=N) turns, then takes the photo, in one step. pose() reports the distance moved since the previous pose(). The system prompt tells the model that avoidance is on, so a move that goes nowhere means it's blocked and should look and go around. There's no backward move. The run stops after 150 model calls (each tool result tells the model how many remain), on finish() or on ESC. Only the last 3 camera frames stay in the conversation; older ones become `[earlier camera frame, heading N]`, so per-call cost stays roughly flat. That edits history, so requests send `drop_block` (beta `thinking-binding-controls-2026-08-01`): the API drops the model's older *thinking* blocks instead of returning a 400. Its visible text and tool calls are kept. Log: `runs/<ts>-agent.jsonl`.
+`claude-haiku-5-5` decides every action through the tools look(turn_first?), move(forward/left/right, any duration), turn(any angle), pose(), trick(hello/dance/stretch/sit/stand) and finish(reason). Nothing clamps move duration or turn angle. look(turn_first=N) turns, then takes the photo, in one step. pose() reports the distance moved since the previous pose(). The system prompt states the avoidance setting: with `--avoid`, a move that goes nowhere means it's blocked; **without it (the default), the prompt tells the model nothing will stop the dog but its own judgement.** Stand by with the remote. There's no backward move. The run stops after 150 model calls (each tool result tells the model how many remain), on finish() or on ESC. Only the last 3 camera frames stay in the conversation; older ones become `[earlier camera frame, heading N]`, so per-call cost stays roughly flat. That edits history, so requests send `drop_block` (beta `thinking-binding-controls-2026-08-01`): the API drops the model's older *thinking* blocks instead of returning a 400. Its visible text and tool calls are kept. Log: `runs/<ts>-agent.jsonl`. After StopMove every run prints the **drift readout** (see Record); with `--map`/`--viz` it also exports `runs/<ts>-agent.map/`.
+
+## Record + drift test (read-only, you drive with the remote)
+```bash
+./run.sh record                 # until ESC
+./run.sh record --viz           # with the live viewer
+./run.sh record --seconds 600   # stop by itself after 10 min
+```
+Sends **no** motion, stand or StopMove (only subscriptions, video on, lidar on). He's yours to drive with the **physical remote** the whole time, and yours to stop.
+1. Tape a start mark on the floor and put him on it, facing a second mark (or a wall feature) so you can match the heading at the end.
+2. Start `./run.sh record` and wait for `>>> RECORDING`. After 30 s it prints the **on-dog SLAM probe**: every `rt/uslam/*`, `rt/mapping/grid_map`, `rt/lio_sam_ros2/...` and `rt/qt_*` topic with its message count, rate and first-message structure, then `VERDICT  own SLAM pose: YES/NO   grid map: YES/NO`. If either is YES, tell Claude: the plan is to visualize the dog's own map instead.
+3. Drive a 5–10 minute loop around the room with the remote. Finish **exactly on the start mark, facing the same way**. Stand still a few seconds, then ESC.
+4. Read the end-of-run output:
+   - `DRIFT READOUT`: final pose, path length, start → end straight-line distance and heading change. Because he ended on the mark, **the straight-line distance and heading change are the odometry drift.** Under ~10 cm and a few degrees: no SLAM needed (docs/MAPPING_DECISION.md).
+   - `CONNECTION`: `held the whole time` plus a path > 0.5 m means the remote drove him without taking the WebRTC slot. A drop prints `!! WebRTC CONNECTION DROPPED` the moment it happens.
+   - `MAP`: the exported `runs/<ts>-record.map/` (cloud.ply, grid.png, map.json).
+5. `./run.sh viz runs/<ts>-record.jsonl` replays it; look for doubled walls where he came back past the start.
+
+Telemetry silence is reported (`!! TELEMETRY SILENT`) but doesn't stop the recording: nothing here moves him.
+
+## Visualization (Rerun, browser viewer)
+```bash
+./run.sh agent --viz "explore the room"            # live
+./run.sh viz runs/<ts>-agent.jsonl                 # replay, no dog needed
+./run.sh viz runs/<ts>-agent.jsonl --save x.rrd    # write a file instead of serving
+./run.sh viz runs/<ts>-record.jsonl --export       # replay + write the map again
+```
+Open the printed `http://localhost:9090/?url=...` in a **Windows** browser. Panels: the room in 3D (lidar voxels accumulated in the odom frame, the latest scan in pink, the dog's box and nose arrow, its trail), the **2D occupancy grid** (black obstacle 0.15–1.0 m above the floor, `mapping.OBSTACLE_BAND_M`, white floor, grey unknown; north up; the dog as a red arrow and its path), the camera, the current step's reasoning, and a decision log. Scrub the timeline (`time` or `step`) to watch the map build up. With `--viz` the agent also turns the lidar stream on and records `runs/<ts>-agent.sensors/`; after the run the viewer stays up until ESC. Runs recorded before `--viz` replay with pose track and reasoning only (no camera or lidar was saved); their absolute heading is estimated from the direction of forward moves. A viz error is printed once and ignored: it never stops the run.
+
+## Doorway test (does avoidance refuse a gap he can walk through?)
+```bash
+./run.sh avoidtest --doorway [--seconds 3]
+```
+Put him on a marked spot about 1 m in front of the doorway, facing it. Three trials from that mark; between trials, put him back and press SPACE: **C** avoidance ON, joystick 0.3; **B** avoidance OFF, the *same* joystick 0.3 (so C vs B differs only in avoidance, same units); **A** avoidance OFF, sport Move 0.3 m/s (what the agent does by default). Each row logs distance, speed and the per-direction minimum of `range_obstacle`. **B and A have no avoidance: if he's misaligned he walks into the frame. Stand at the doorway with the remote.**
+
+## Camera calibration (once; needed before the agent gets `objects()`)
+```bash
+./run.sh camcal --make-board      # once: writes docs/checkerboard_9x6.png
+./run.sh camcal                   # open the printed http://localhost:9090/... URL
+```
+Read-only: no motion. Print `docs/checkerboard_9x6.png` and tape it to something rigid and flat, or show it full-screen on a monitor or tablet (turn the brightness up and avoid glare). Hold it in front of his camera; green dots in the viewer mean all corners are found. **SPACE** captures a view. Get 15 to 25 views, holding still for each. Cover the **whole frame, especially the left and right edges and the corners** (that's where the distortion is; the coverage map printed after each capture says what's still thin), tilt the board in different directions up to about 45°, and vary the distance so the board fills a quarter to half of the frame. **ESC** calibrates: it prints the RMS error (under 0.5 px good, over 1 px redo), the true HFOV and a column-to-bearing table, and saves `models/camera_calib.json`, which `vision.py` loads. To recalibrate from the saved frames without the dog: `./run.sh camcal --from runs/<ts>-camcal`.
+
+(`./run.sh fov`, which turns the dog and measures the image shift, is only a cross-check now. In a room it reads low, about 71°, because the camera sits ahead of the turning axis and the parallax looks like a narrower lens.)
+
+## Turn accuracy
+```bash
+./run.sh turntest
+```
+**He turns in place**, so clear a 1 m circle. He stands, waits 3 s, then does ±10, ±5, ±15, ±30, ±45, ±90 and ±180°, each settled and read from the IMU, and prints asked, turned and error per turn plus the learned turn parameters (minimum yaw command, coast/spring-back, pulse gain). Per-turn traces go to `runs/<ts>-turntest.jsonl`. Learning starts from scratch every run, so the first turn or two take longer.
+
+## Speed calibration (does move(T) cover 0.3 x T?)
+```bash
+./run.sh speedcal [--speed 0.3] [--trials 1,2,3,1,2,3,1,2,3]
+```
+**He walks forward**, one trial per SPACE. Tape a start mark and a straight, clear lane of 1.5 m or more. Each trial: front feet on the mark, SPACE, he walks T seconds and stops. Tape front feet to mark, type the cm and press Enter. Put him back on the mark between trials (remote or `./run.sh`). At the end you get the per-trial table, the real speed fitted from the tape (and from odometry, which the tape also checks), and the % error of the agent's speed assumption.
+
+## Camera-only distance (works without lidar)
+```bash
+./run.sh camdist --height 0.XX     # floor -> centre of the camera lens, metres, dog standing
+```
+Needs the camera calibration first (`./run.sh camcal`). He stands and doesn't walk. Use a **person standing** or a **chair** as the target (a cardboard box isn't a class YOLO knows). Per trial: place it, tape floor distance from the dog's **body centre** (about 35 cm behind the nose) to where the target touches the floor, SPACE, type the cm and press Enter. Spread the distances out: 0.6, 0.8, 1, 1.5, 2, 2.5, 3, 4 m. At ESC it fits the camera tilt and prints each trial's error with the tilt fitted on the *other* trials (an honest accuracy number), the lidar distance alongside if the lidar is up, and the two lines for `vision.py`. Frames are saved to `runs/<ts>-camdist/`.
+
+## Dog's own ranges vs ours (read-only)
+```bash
+./run.sh ranges
+```
+One line a second: the dog's four `range_obstacle` floats (r0..r3, order undocumented), then our lidar `range_at` at 0 / 90 / 180 / 270° (ahead / **left** / behind / **right**) in a 10° and a 90° sector. Put a box about 1 m away straight ahead, then left, behind and right of him. The r that drops each time is that direction, and its value should track one of our columns. If r0..r3 are all 0, the avoidance service is down (avoidance state is printed at the top).
 
 ## API failures are fatal
-Every LLM script (agent, live, explore, hallway) makes one tiny API call **before the dog stands**. Any API error then or later prints a `!! API FAILURE - STOPPING THE DOG` banner, sends StopMove and exits with code 2. Nothing falls back to moving. Bad JSON from explore/hallway still falls back as before, but only when the API itself worked. All of them share `llm.py`, which forces **IPv4**: on the iPhone hotspot IPv6 to the API hangs, and each call used to take 30–40 s. The earlier "APIConnectionError on every call" came from an old Brotli library in the venv (fixed by upgrading to brotli ≥ 1.2.0).
-
-## One-action-per-call agent (older proof of concept)
-```bash
-./run.sh live             # text only
-./run.sh live --vision    # one camera frame (JPEG, 640 px wide) per decision
-```
-Needs `ANTHROPIC_API_KEY=...` in `.env` and internet, so use sta mode, not the dog's hotspot. Model: `MODEL` at the top of `agent_live.py`. Turns avoidance ON (refuses to start otherwise), then BalanceStand. Then it repeats: one API call, one JSON action, execute it, print one line. `duration_s` is clamped to 1–4 s. Moves are re-sent at 10 Hz for that long. Tricks run once, then he holds still for the duration; `pose` is ended with StopMove afterwards. Bad JSON or an unknown action prints and is skipped. Raw replies go to `runs/<timestamp>.jsonl`. ESC or Ctrl+C sends StopMove and quits, even mid-API-call. `backward` is one of the allowed actions, and **he can't see behind him**.
-
-## Explore (look, pick, walk ×3)
-```bash
-./run.sh explore
-```
-Needs `ANTHROPIC_API_KEY` and internet (sta mode). Avoidance ON, otherwise it won't start. Each round:
-1. Turns to face heading 0, then right in 90° steps, grabbing a frame at 0/90/180/270.
-2. Sends all four labelled frames to `claude-haiku-5-5`, along with the headings already walked toward.
-3. Turns to the chosen heading and walks 2–5 s.
-
-Headings are degrees clockwise from the direction he faced at startup. Turns stop on the IMU yaw. Without IMU data they fall back to timed turns, which is uncalibrated, and the startup line says `IMU MISSING`. Bad JSON, a refusal or an API error picks a random heading, logged as `FALLBACK`. Log: `runs/<ts>-explore.jsonl`.
-
-## Hallway (out to the end and back)
-```bash
-./run.sh hallway
-```
-Needs `ANTHROPIC_API_KEY` and internet (sta mode). Avoidance ON, otherwise it won't start. **Start him facing down the hallway.** His starting IMU yaw becomes the hallway heading, and his starting `rt/utlidar/robot_pose` becomes home.
-- **Out:** each burst sends one camera frame to `claude-haiku-5-5`, which answers `forward`, `adjust_left`/`adjust_right` (a ~15° turn, then walk) or `at_end`. After each burst he turns back if he's more than 10° off the hallway heading. The leg ends on `at_end` or after 15 bursts.
-- **Turn:** 180° on the IMU.
-- **Back:** the same, and he also stops within 0.5 m of home.
-
-walk_s is clamped to 1–3 s. Bad JSON means forward 1.5 s, logged `FALLBACK`. Log: `runs/<ts>-hallway.jsonl`.
+`agent.py` makes one tiny API call **before the dog stands**. Any API error then or later prints a `!! API FAILURE - STOPPING THE DOG` banner, sends StopMove and exits with code 2. Nothing falls back to moving. It gets its client from `llm.py`, which forces **IPv4**: on the iPhone hotspot IPv6 to the API hangs, and each call used to take 30–40 s. The earlier "APIConnectionError on every call" came from an old Brotli library in the venv (fixed by upgrading to brotli ≥ 1.2.0).
 
 ## Sensor probe (read-only, no motion)
 ```bash
@@ -114,13 +156,15 @@ Listens for 10 s, then reports message counts for the lidar point cloud, lidar s
 | `Motion mode: (no answer ...)` | Normal on newer firmware | Ignore it. |
 | `BalanceStand -> code N` (non-zero) or `no reply` | He didn't take the stand command | Stand him up with the remote, then run again. |
 | READY shows but he doesn't move | Commands are arriving but being ignored | Make sure he's standing (not lying or damped) and that the remote isn't in a mode that overrides app control. Try ESC, then `./run.sh` again. |
-| `Avoidance ON -> code N ... did not take` / `[AVOID ?]` | The avoidance service rejected the switch or didn't answer. The Air may not support it. | In drive.py you're on the unprotected sport-Move path; drive carefully. Wander won't start. |
-| `ABORT obstacle avoidance not confirmed ON` (wander) | Same as above | Don't wander. Run `./run.sh probe` and check the code you got. |
+| `Avoidance ON -> code N ... did not take` / `[AVOID ?]` | The avoidance service rejected the switch or didn't answer. The Air may not support it. | In drive.py you're on the unprotected sport-Move path; drive carefully. |
+| `AVOID ON requested - NO REPLY ...; continuing` | `--avoid` was asked for but the avoidance service didn't answer. The script carries on, on the unprotected sport-Move path. | ESC if you wanted avoidance; power-cycle, then `./run.sh ready`. |
 | Avoidance ON but he won't move with W | The avoidance service may need joystick input to be allowed from the API | Press B to turn avoidance off and drive on sport Move, or try `AVOID_DRIVE_PATH = "api"`. Tell Claude the codes you saw. |
 | `TrotRun ... -> code N` (non-zero) | This firmware doesn't support TrotRun. It's only in the newer MCF command table. | Use + and L for speed instead. |
 | `SpeedLevel ... -> code N` (non-zero), or `lvl ?` | Level change rejected, or the robot didn't report its starting level | `lvl ?` only means the start level is unknown. The first L press sets 0 (normal). |
 | `429 Too Many Requests` / `NoSdpAnswerError` | You reconnected too soon after the last session | Wait about 20 s and run it again. |
 | `DataChannelTimeoutError` (stuck at ICE `checking`) | Another client holds the dog's connection, or Windows is blocking incoming UDP | Force-quit the Unitree app, and set the Wi-Fi network to **Private** in Windows. |
+| `ABORT robot did not answer: rt/api/obstacles_avoid/request api 1001` | The dog's obstacle-avoidance service has stopped (sport commands still work) | Power-cycle the dog, then `./run.sh check` until it says ALL PASS. |
+| `!! TELEMETRY LOST - STOPPING THE DOG` | IMU/odometry stopped updating for more than 3 s mid-run | Reconnect. If it repeats, power-cycle. `./run.sh check` shows the telemetry rates. |
 | `StopMove failed` on exit | The connection dropped before the stop got through | **Use the remote to stop him.** |
 
 ## If he won't stop

@@ -7,7 +7,6 @@ Answers: is the lidar point cloud / camera readable on this Go2 Air?
 """
 import asyncio
 import sys
-import time
 
 from robot import RTC_TOPIC, ConnectFailed, QuitRequested, Robot
 
@@ -34,7 +33,10 @@ async def main():
         return 1
     try:
         # Same sequence as examples/go2/data_channel/lidar/lidar_stream.py
-        await robot.conn.datachannel.disableTrafficSaving(True)
+        try:                                          # the library's publish has no timeout:
+            await asyncio.wait_for(robot.conn.datachannel.disableTrafficSaving(True), 5)   # don't hang
+        except Exception as e:
+            print(f"disableTrafficSaving: no answer ({type(e).__name__}) - continuing")
         robot.conn.datachannel.set_decoder(decoder_type="native")
         robot.conn.datachannel.pub_sub.publish_without_callback(RTC_TOPIC["ULIDAR_SWITCH"], "on")
         for topic in TOPICS.values():
@@ -56,9 +58,10 @@ async def main():
         if isinstance(s, dict):
             inner = s.get("data")
             pts = None
-            if isinstance(inner, dict) and callable(inner.get("points")):
-                try:
-                    pts = len(inner["points"]())
+            if isinstance(inner, dict) and inner.get("points") is not None:
+                try:                                  # native decoder: ndarray; older ones: a callable
+                    p = inner["points"]
+                    pts = len(p() if callable(p) else p)
                 except Exception:
                     pts = None
             print(f"     lidar sample keys: {sorted(s.keys())}" + (f", points/frame: {pts}" if pts is not None else ""))
@@ -66,12 +69,8 @@ async def main():
         print(f"{'YES' if n else 'no ':3}  {n:5d} frames ({n / PROBE_S:5.1f}/s)  camera (WebRTC video track)"
               + (f"  {robot.frame.width}x{robot.frame.height}" if robot.frame is not None else ""))
     finally:
-        try:
-            # Lidar is deliberately left ON: obstacle avoidance depends on it.
-            robot.conn.video.switchVideoChannel(False)
-        except Exception:
-            pass
-        await robot.conn.disconnect()
+        # Lidar is deliberately left ON: obstacle avoidance depends on it.
+        await robot.close()                     # video off, pump stopped, then peer closed
     return 0
 
 
