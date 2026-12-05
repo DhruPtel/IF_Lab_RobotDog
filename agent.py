@@ -345,6 +345,11 @@ class Agent:
                     codes.append(f"{cmd}=no-reply")
             return f"Robot reply codes (0 = accepted): {', '.join(codes)}", ", ".join(codes)
         if name == "finish":
+            if self.deadline is not None and time.monotonic() < self.deadline - 20:
+                left = (self.deadline - time.monotonic()) / 60
+                return (f"Not finished: {left:.1f} minutes of exploring left. Stairs or a tight spot in one "
+                        "direction is not a reason to stop - turn around and explore elsewhere: other "
+                        "doorways, the other side of the room, back the way you came."), "finish refused (time left)"
             self.finished = str(args.get("reason", ""))
             return "Run ended.", self.finished
         return f"Unknown tool {name!r}.", "unknown tool"
