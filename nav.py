@@ -35,7 +35,8 @@ EXACT_COAST_MIN_RATE = 8.0   # deg/s: only predict coasting when he is clearly r
                              # makes the rate noisy at ~1 deg)
 EXACT_SETTLE_S = 1.5     # wait after stopping before re-checking. Was 0.6: on the dog (12-03) he
                          # springs back 3-5 deg toward the start while his legs settle (~1 s)
-EXACT_TRIES = 6          # turn + settle + re-check cycles
+EXACT_TRIES = 8          # turn + settle + re-check cycles
+EXACT_FINAL_DEG = 2.0    # still this far off after the tries: one more pulse
 EXACT_STALL_S = 1.0      # under EXACT_STALL_DEG of progress in this long -> raise the minimum
 EXACT_STALL_DEG = 1.5    # (above the ~1 deg gait sway, which fooled the old check)
 EXACT_MIN_STEP = 0.1
@@ -86,6 +87,8 @@ class Nav:
         # the first), so anything else that wants sportmodestate - the IMU
         # recorder - hooks in here instead of subscribing itself.
         self.state_tap = None         # callable(data dict) or None
+        self.battery = None           # % state of charge, rt/lf/lowstate bms_state.soc
+        self.battery_t = 0.0
 
     # ── subscriptions ───────────────────────────────────────────────
     def _on_state(self, message):
@@ -107,6 +110,18 @@ class Nav:
                 self.state_tap(d)
             except Exception:
                 pass
+
+    def _on_low(self, message):
+        try:
+            self.battery = int(message["data"]["bms_state"]["soc"])
+            self.battery_t = time.monotonic()
+        except Exception:
+            pass
+
+    def battery_text(self):
+        if self.battery is None:
+            return "battery ?"
+        return f"battery {self.battery}%"
 
     def _on_pose(self, message):
         try:
@@ -135,6 +150,7 @@ class Nav:
         wait for IMU/pose, set heading 0. Returns a one-line status."""
         self.robot.subscribe(RTC_TOPIC["LF_SPORT_MOD_STATE"], self._on_state)
         self.robot.subscribe(RTC_TOPIC["ROBOTODOM"], self._on_pose)
+        self.robot.subscribe(RTC_TOPIC["LOW_STATE"], self._on_low)
         t0 = self.started_t = time.monotonic()
         if video:
             await self.robot.start_video(VIDEO_WARMUP_S)
@@ -296,8 +312,8 @@ class Nav:
             err = wrap180(target_deg - self.heading())
             if abs(err) <= EXACT_TOL_DEG:
                 return err, attempt - 1
-            if best is not None and abs(err) > best + 0.5 and attempt > 2:
-                return err, attempt - 1                     # corrections are making it worse: stop hunting
+            # (12-04: the old "corrections are making it worse: stop" exit left agent turns 8.3 deg
+            # short on average - on the dog the error bounces with gait sway; keep correcting)
             best = abs(err) if best is None else min(best, abs(err))
             sign = 1 if err > 0 else -1
             if abs(err) < EXACT_PULSE_DEG:
@@ -346,7 +362,11 @@ class Nav:
             if progress:
                 progress(f"try {attempt}: heading {self.heading():.1f}, {left:+.1f} deg to go "
                          f"(min yaw cmd {self.turn_zmin:.2f}, coast k {self.turn_k:+.2f} s)")
-        return wrap180(target_deg - self.heading()), EXACT_TRIES
+        err = wrap180(target_deg - self.heading())
+        if abs(err) > EXACT_FINAL_DEG:                      # one last pulse rather than stop short
+            await self._pulse(err, log, progress, EXACT_TRIES + 1, target_deg)
+            err = wrap180(target_deg - self.heading())
+        return err, EXACT_TRIES
 
     async def _pulse(self, err, log, progress, attempt, target_deg):
         """One small correction: turn_zmin for |err| / turn_g seconds (at least

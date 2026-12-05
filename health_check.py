@@ -59,6 +59,8 @@ async def main():
     try:
         r.subscribe(RTC_TOPIC["LF_SPORT_MOD_STATE"], lambda m: counts.__setitem__("sportmodestate", counts["sportmodestate"] + 1))
         r.subscribe(RTC_TOPIC["ROBOTODOM"], lambda m: counts.__setitem__("robot_pose", counts["robot_pose"] + 1))
+        bat = {}
+        r.subscribe(RTC_TOPIC["LOW_STATE"], lambda m: bat.__setitem__("soc", (m.get("data") or {}).get("bms_state", {}).get("soc")))
 
         def on_ms(m):
             counts["multiplestate"] += 1
@@ -99,6 +101,7 @@ async def main():
         results.append(cam >= 5)
         print(f"{'PASS' if cam >= 5 else 'FAIL'}  camera frames{'':<25} {cam:5.1f}/s"
               + (f"  {r.frame.width}x{r.frame.height}" if r.frame is not None else ""))
+        print(f"{'info':4}  battery {bat.get('soc', '?')}%  (rt/lf/lowstate)")
         avoid_field = "obstaclesAvoidSwitch" in ms
         print(f"{'info':4}  multiplestate fields: {sorted(ms)}"
               + ("" if avoid_field else "   <- no obstaclesAvoidSwitch: avoidance service likely down"))

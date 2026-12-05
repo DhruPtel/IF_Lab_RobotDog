@@ -49,6 +49,7 @@ COOLDOWN_S = 25         # after READY: let the dog's signaling accept a new clie
 SIGNALING_PORTS = (9991, 8081)  # 9991 on current firmware; 8081 on old firmware
 
 CHECKS = ("sig", "dc", "sport", "mode", "avoid", "tel", "cam", "lidar")
+SHOW = CHECKS + ("bat",)         # shown, not required (battery % from rt/lf/lowstate)
 OUT = sys.__stdout__
 
 
@@ -84,7 +85,7 @@ def line(text):
 def fmt(st):
     def f(k, v):
         return f"{k}:{v}"
-    return "  ".join(f(k, st.get(k, "--")) for k in CHECKS)
+    return "  ".join(f(k, st.get(k, "--")) for k in SHOW)
 
 
 async def attempt(host, tap):
@@ -113,6 +114,13 @@ async def attempt(host, tap):
             counts = {"s": 0, "p": 0}
             r.subscribe(RTC_TOPIC["LF_SPORT_MOD_STATE"], lambda m: counts.__setitem__("s", counts["s"] + 1))
             r.subscribe(RTC_TOPIC["ROBOTODOM"], lambda m: counts.__setitem__("p", counts["p"] + 1))
+
+            def on_low(m):
+                try:
+                    st["bat"] = f'{int(m["data"]["bms_state"]["soc"])}%'
+                except Exception:
+                    pass
+            r.subscribe(RTC_TOPIC["LOW_STATE"], on_low)
 
             async def ask(topic, api_id):
                 try:

@@ -39,6 +39,7 @@ BUMP_WINDOW_S = 0.8       # commanded forward but under BUMP_PROGRESS_M in this 
 BUMP_PROGRESS_M = 0.05
 BUMP_GRACE_S = 1.0        # start-up: don't judge progress in the first second
 LIDAR_MAX_AGE_S = 1.0
+DROP_CHECK_OVER_M = 1.0   # walks longer than this get a camera stairs/drop-off check first
 K_YAW, Z_MIN, Z_MAX, YAW_DEAD_DEG = 2.0, 0.25, 0.6, 1.5
 # ─────────────────────────────────────────────────────────────────────
 
@@ -93,6 +94,12 @@ async def guarded_forward(nav, ranger, robot, dist=None, seconds=None, speed=WAL
                 "camera_overrides": 0, "camera_notes": []}
     if viz:
         viz.clear_stop(time.time())
+    plan = dist if dist is not None else (seconds or 0) * speed
+    if confirm is not None and plan > DROP_CHECK_OVER_M and hasattr(confirm, "drop_ahead"):
+        drop, why = await confirm.drop_ahead(plan)
+        if drop:
+            return {"result": "refused", "reason": f"camera sees a drop-off / stairs ahead: {why}",
+                    "walked_m": 0.0, "clear_ahead_m": clear, "camera_overrides": 0, "camera_notes": [why]}
     if clear is not None and clear < STOP_AT_M and confirm is not None:
         ok, why = await confirm(f"{clear:.2f} m in front of its nose")
         camera_notes.append(why)

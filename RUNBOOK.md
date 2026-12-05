@@ -61,6 +61,11 @@ Speeds and the hold timeout are at the top of `drive.py` (`SPEED`, `YAW`, `HOLD_
 
 ## Goal agent (tool use)
 ```bash
+./run.sh agent --viz --minutes 7 --no-hold "Explore and go through gaps and doorways"
+```
+`--minutes N` stops him by itself; `--no-hold` closes the viewer at the end (frees port 9090 for the next run). It also runs headless (from a script) - Ctrl+C / SIGINT stop it. At start it prints the battery %; `pose()` reports it too. Tools for spaces: `go_through()` (doorway/gap ahead) / `go_through(bearing)`, `openings()`, guarded `move("forward")`; `say(text)` speaks; turns step away first if his back end would swing into something, and retry if he was pinned.
+
+```bash
 ./run.sh agent "walk to the end of the hallway and come back"
 ./run.sh agent --avoid "..."       # obstacle avoidance ON (default OFF)
 ./run.sh agent --viz "..."         # live Rerun viewer in the browser + sensor recording + map

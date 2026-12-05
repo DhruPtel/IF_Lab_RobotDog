@@ -17,7 +17,8 @@ Manual tool-use loop. Tools:
                               range_obstacle next to ours, for comparison)
   nearest_obstacle()          bearing + distance of the closest lidar obstacle
   gap_width(bearing)          width of the opening that way, and whether the body fits
-  pass_gap(bearing)           walk through that opening in one closed-loop manoeuvre
+  go_through(bearing?)        through the doorway/gap ahead (or at bearing): approach square, pass, walk on
+  say(text)                   speak through the dog's speaker (say.py)
                               (gap_pass.py: square up, centre on it, creep through)
   objects()                   YOLO labels + bearing + lidar distance (vision.py); offered
                               only once the camera is calibrated (./run.sh camcal)
@@ -94,11 +95,11 @@ Measuring distance - measure, don't estimate from the image:
 - A doorway is passable only if gap_width says fits (the body needs {corridor} m).
 - openings() lists the gaps the lidar map shows around you (doorways first): bearing, distance, width. It only knows what the lidar has seen, so scan first (look in 4 directions turns you and fills the map), and confirm with the camera which one is the real door.
 - FINDING THE DOOR: if the camera does not show the doorway, do NOT scan blindly. Call openings() first and turn toward the nearest candidate with kind "door" by its bearing (turn(bearing) - that is the short way round), then look(). Only if no "door" candidate exists, scan with look(turn_first=90) steps. Close to a wall or door frame the camera may show only wall: the lidar still knows where the opening is.
-- TO EXIT THROUGH A DOOR: as soon as the camera shows the doorway roughly in front of you (anywhere in the image), call go_through_door(). It finds the opening nearest straight ahead with the lidar, walks up to it, goes through and continues into clear space. Do NOT pick bearings from openings() for a door you can see - go_through_door() does that. If the door is not in view, turn (look(turn_first=...)) until it is.
-- NEVER choose an opening you have not seen as a doorway in the camera. In a furnished room the lidar lists many "doors" that are really gaps between chairs or stands. The real one is the opening that is in your CURRENT camera view: turn until the doorway is in the middle of the image, then call openings() and use the candidate marked in_view (|bearing| <= 30); if none is in view, walk toward the doorway you see and measure again.
-- To leave a room: 1) look around (look(turn_first=90) x4) and find the door in the images; 2) face it, then openings() and take the in_view candidate; 3) turn to its bearing; 4) if it is more than about 2 m away, move("forward") toward it (forward moves are guarded: they stop by themselves for a wall or object in your lane and report it); 5) pass_gap(0) to go through; 6) after you are through, check range_at(0) and keep walking only into clear space.
-- Forward moves stop by themselves ~0.3 m before anything in your lane and if you bump into something; door frames beside you do not stop them. If a forward move reports a wall or "did not move", that direction is really blocked: turn or sidestep, don't repeat it.
-- To go THROUGH a doorway or any tight gap, use pass_gap(bearing) instead of move(): it squares up to the opening, centres on it and creeps through, correcting from the lidar several times a second, and stops by itself if it gets too close to anything. Get within about 2 m of the opening and roughly facing it first. If it refuses or stops, read the reason; don't force the gap with move().
+- GOING THROUGH A DOORWAY OR A GAP: use go_through(). With the doorway or gap roughly ahead in the camera, call go_through() with no bearing: it takes the lidar opening nearest straight ahead, walks to the spot square in front of it, goes through and walks on into clear space. For a gap off to one side, call go_through(bearing) with its bearing from openings() or gap_width(). If the lidar sees no opening (glass doors), go_through() walks straight ahead on the camera's word. Never use move() to squeeze through a gap.
+- NEVER go through an opening you have not seen in the camera. In a furnished room the lidar lists many "doors" that are really gaps between chairs or stands; the camera tells you which is real.
+- Forward moves are guarded: they stop by themselves ~0.3 m before anything in your lane and if you bump into something (door frames beside you do not stop them), and before a longer move the camera checks for stairs or drop-offs. So walk in confident legs of 2-3 m across open floor; don't inch forward 0.4 m at a time. If a move reports a wall, a drop-off or "did not move", that direction is really blocked: turn or sidestep.
+- Never go onto stairs, up or down.
+- say(text) speaks through the dog's speaker. Greet people you meet briefly; trick("hello") waves.
 - Limits: the lidar sees about 3 m, and only things {band_lo}-{band_hi} m above the floor; it misses glass, very low objects, and overhangs. null means nothing seen in range, not proven clear - especially behind the dog, where the lidar does not look. Use the camera to tell what things are.
 {objects}
 Keep moving. Your default is to walk, not to stop:
@@ -140,13 +141,12 @@ TOOLS = [
     {"name": "gap_width", "description": "Width of the opening (doorway, gap between objects) the dog would walk through heading toward bearing_deg (positive = right), and whether its body fits.",
      "input_schema": {"type": "object", "properties": {"bearing_deg": {"type": "number"}},
                       "required": ["bearing_deg"]}},
-    {"name": "go_through_door", "description": "Use when the doorway is visible in the current camera image, roughly ahead. Finds the lidar opening nearest straight ahead (within 30 deg), walks up to it if it is far, passes through it (square up, centre, walk through) and then walks on up to 1.5 m into clear space. Reports what it did, or why it could not.",
-     "input_schema": {"type": "object", "properties": {}}},
     {"name": "openings", "description": "Gaps around the dog from the lidar map: kind (door = both sides are walls; gap = between other things), width_m, distance_m, bearing_deg (positive = right, like turn()), in_view (within the camera's view, |bearing| <= 30). In-view candidates first. Only what the lidar has seen so far. Use it to measure the doorway you SEE in the camera, not to pick one blind.",
      "input_schema": {"type": "object", "properties": {}}},
-    {"name": "pass_gap", "description": "Walk through the opening (doorway, gap between furniture) at bearing_deg (positive = right) in one careful manoeuvre: turns square to it, sidesteps onto its centre line, creeps through slowly while re-centring from the lidar, and stops when the whole body is through. Refuses without moving if the opening is too narrow, over 2.5 m away, or the dog is too close to line up. Stops early (and says why) if anything comes too close.",
-     "input_schema": {"type": "object", "properties": {"bearing_deg": {"type": "number"}},
-                      "required": ["bearing_deg"]}},
+    {"name": "go_through", "description": "Go through a doorway or a gap between objects. No bearing: the opening nearest straight ahead (use when the camera shows it roughly ahead). With bearing_deg (positive = right): the mapped opening nearest that bearing. Walks to the spot square in front of it if needed, passes through centred, then walks on into clear space. With no lidar opening ahead (glass) it walks straight on the camera's word. Reports what happened.",
+     "input_schema": {"type": "object", "properties": {"bearing_deg": {"type": "number"}}}},
+    {"name": "say", "description": "Speak a short sentence out loud through the dog's speaker.",
+     "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
     {"name": "trick", "description": "Perform a built-in move: hello (wave), dance, stretch, sit, stand (stand back up after sit).",
      "input_schema": {"type": "object", "properties": {
          "name": {"type": "string", "enum": ["hello", "dance", "stretch", "sit", "stand"]}},
@@ -192,14 +192,16 @@ class Agent:
         self.ranger = Ranger(self.nav)
         self.vision = Vision(self.robot, self.ranger)    # YOLO loads lazily / in run()
         self.client = make_client()
-        from camcheck import CameraConfirm
-        self.confirm = CameraConfirm(self.nav, self.client, log=self.log, say=say)   # lidar stop -> camera check
         self.start_pos = None
         self.last_pose_pos = None
         self.finished = None
+        self.minutes, self.deadline = None, None
         self.images = []          # (image block dict inside messages, heading) oldest first
         Path("runs").mkdir(exist_ok=True)
         self.log_path = Path("runs") / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-agent.jsonl")
+        from camcheck import CameraConfirm
+        self.confirm = CameraConfirm(self.nav, self.client, log=self.log, say=say,   # lidar stop -> camera check
+                                     save_dir=self.log_path.with_suffix(".camchecks"))
         self.viz = self.feed = None
         self.drift = DriftTracker()
         self.vmap = VoxelMap() if (map_ or viz) else None
@@ -223,8 +225,8 @@ class Agent:
             pre = ""
             if args.get("turn_first") not in (None, 0):
                 deg = float(args["turn_first"])
-                turned = await self.nav.turn_by(deg)
-                pre = f"Turned {turned:.0f} deg first. "
+                turned, note = await self.safe_turn(deg)
+                pre = f"{note}Turned {turned:.0f} deg first. "
             await self.nav.pause(SETTLE_S)
             jpeg = self.nav.jpeg_b64()
             heading = round(self.nav.heading())
@@ -263,8 +265,8 @@ class Agent:
             return f"Commanded {direction} for {secs:.1f} s. Call pose() to see how far you actually moved.", f"{direction} {secs:.1f}s"
         if name == "turn":
             deg = float(args.get("degrees", 0))
-            turned = await self.nav.turn_by(deg)
-            return (f"Turned {turned:.0f} deg (asked {deg:.0f}). Heading now {self.nav.heading():.0f} deg.",
+            turned, note = await self.safe_turn(deg)
+            return (f"{note}Turned {turned:.0f} deg (asked {deg:.0f}). Heading now {self.nav.heading():.0f} deg.",
                     f"{turned:+.0f} deg -> heading {self.nav.heading():.0f}")
         if name == "pose":
             p = self.nav.position()
@@ -274,10 +276,22 @@ class Agent:
             from_start = math.hypot(p[0] - self.start_pos[0], p[1] - self.start_pos[1])
             self.last_pose_pos = p
             out = {"x_m": round(p[0], 2), "y_m": round(p[1], 2), "heading_deg": round(self.nav.heading()),
-                   "moved_since_last_pose_m": round(moved, 2), "distance_from_start_m": round(from_start, 2)}
+                   "moved_since_last_pose_m": round(moved, 2), "distance_from_start_m": round(from_start, 2), "battery_pct": self.nav.battery}
             return json.dumps(out), f"moved {moved:.2f} m, from start {from_start:.2f} m"
         if name == "objects":
             return await self.objects_tool()
+        if name == "say":
+            import say as saymod
+            try:
+                how = await saymod.say(self.robot, str(args.get("text", ""))[:300])
+            except Exception as e:                         # speech must never stop a run
+                return f"Could not speak: {type(e).__name__}: {e}", "say failed"
+            return "Said it.", how
+        if name == "go_through":
+            if args.get("bearing_deg") is None:
+                name = "go_through_door"
+            else:
+                name = "pass_gap"
         if name == "go_through_door":
             try:
                 await self.ensure_lidar()
@@ -334,6 +348,70 @@ class Agent:
             self.finished = str(args.get("reason", ""))
             return "Run ended.", self.finished
         return f"Unknown tool {name!r}.", "unknown tool"
+
+    # ── tight spots (12-04: back legs scraped when turning near walls; two 60 deg turns
+    #    moved 1-2 deg while he was pinned against a wall) ─────────────────────────────
+    SWING_R_M = 0.42            # his back end sweeps ~half his diagonal when turning in place
+    STEP_AWAY_S = 0.5           # x 0.3 m/s = ~0.15 m
+
+    async def _step_away(self, why):
+        """Step ~0.15 m directly away from the nearest obstacle, in whichever of
+        forward / left / right is most opposite to it and has room. Returns a note."""
+        try:
+            snap = self.ranger.snapshot()
+        except RangingUnavailable:
+            return ""
+        near = snap.nearest_obstacle()                     # (bearing +left, metres)
+        if near is None:
+            return ""
+        b, r = near
+        options = {(1, 0): 0.0, (0, 1): 90.0, (0, -1): -90.0}   # (x, y) unit -> bearing +left
+        best = None
+        for (vx, vy), ob in options.items():
+            away = abs(((ob - (b + 180)) + 180) % 360 - 180)    # 0 = exactly away from it
+            room = snap.range_at(ob, 30)
+            if room is not None and room < 0.45:
+                continue
+            if best is None or away < best[0]:
+                best = (away, vx, vy, ob)
+        if best is None:
+            return ""
+        _, vx, vy, ob = best
+        end = time.monotonic() + self.STEP_AWAY_S
+        while time.monotonic() < end:
+            self.robot.drive(0.3 * vx, 0.3 * vy, 0)
+            await self.nav.pause(1.0 / self.robot.rate_hz())
+        self.robot.drive(0, 0, 0)
+        await self.nav.pause(0.4)
+        side = {0.0: "forward", 90.0: "left", -90.0: "right"}[ob]
+        note = f"stepped {side} away from something {r:.2f} m off ({why}). "
+        say(f"UNSTICK {note}")
+        return note
+
+    def _tail_swing_blocked(self):
+        """Anything inside the circle his back end sweeps when turning in place?"""
+        try:
+            snap = self.ranger.snapshot()
+        except RangingUnavailable:
+            return False
+        m = (snap.r < self.SWING_R_M) & (snap.a < 0.05)
+        return bool(m.any())
+
+    async def safe_turn(self, deg):
+        """turn_by with room for the back legs, and a retry if he was pinned."""
+        note = ""
+        await self.ensure_lidar()
+        if abs(deg) > 15 and self._tail_swing_blocked():
+            note += await self._step_away("tail would swing into it")
+        trace = []
+        turned = await self.nav.turn_by(deg, trace=trace)
+        if abs(deg) > 10 and abs(turned) < 0.3 * abs(deg):
+            note += await self._step_away(f"turn moved only {turned:+.0f} of {deg:+.0f} deg - pinned")
+            more = []
+            turned += await self.nav.turn_by(deg - turned, trace=more)
+            trace += more
+        self.log(event="turn", asked=deg, turned=round(turned, 1), note=note, trace=trace)
+        return turned, note
 
     def _openings(self):
         import doortest
@@ -545,6 +623,8 @@ class Agent:
         messages = [{"role": "user", "content": f"Goal: {self.goal}"}]
         for step in range(1, MAX_STEPS + 1):
             self.nav.check_telemetry()          # before every decision
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                return f"time limit ({self.minutes:g} min)"
             try:
                 pruned = self.prune_images()
                 response = await self.robot.until_quit(self.client.beta.messages.create(
@@ -592,7 +672,8 @@ class Agent:
                 for c in row["calls"]:
                     self.viz.event(time.time(), f"#{step} {c['tool']} -> {c['result']}", step=step)
             remaining = MAX_STEPS - step
-            results.append({"type": "text", "text": f"Model turns remaining: {remaining}."
+            left = "" if self.deadline is None else f" Minutes remaining: {max(0.0, (self.deadline - time.monotonic()) / 60):.1f}."
+            results.append({"type": "text", "text": f"Model turns remaining: {remaining}.{left}"
                             + (" This is your last one - call finish() with an honest reason." if remaining == 1 else "")})
             messages.append({"role": "user", "content": results})
             if self.finished is not None:
@@ -621,6 +702,9 @@ class Agent:
             say(await self.robot.apply_avoid(self.avoid))
             say(f"BalanceStand -> code {await self.robot.sport('BalanceStand')}")
             say(await self.nav.start(video=True) + f", log {self.log_path}")
+            await self.nav.pause(0.5)
+            say(f"BATTERY {self.nav.battery_text()}")
+            self.log(event="battery", pct=self.nav.battery)
             if REQUIRE_CAMERA and not self.nav.camera_ok():
                 say("ABORT  camera is not delivering frames - refusing to run blind "
                     "(power-cycle the dog; set REQUIRE_CAMERA = False to override)")
@@ -677,6 +761,8 @@ async def amain():
     p.add_argument("--viz", action="store_true", help="live Rerun web viewer + sensor recording")
     p.add_argument("--map", action="store_true", help="lidar map + sensor recording without the viewer")
     p.add_argument("--speed", type=float, default=SPEED)
+    p.add_argument("--minutes", type=float, help="stop by itself after this many minutes")
+    p.add_argument("--no-hold", action="store_true", help="with --viz: close the viewer at the end (frees the port)")
     p.add_argument("goal", nargs="*")
     args, _ = p.parse_known_args()
     goal = " ".join(args.goal).strip()
@@ -689,9 +775,13 @@ async def amain():
     except ApiFatal as e:
         print(loud(str(e)))
         return 2
+    a.minutes = args.minutes
+    a.deadline = None if args.minutes is None else time.monotonic() + args.minutes * 60
     loop = asyncio.get_running_loop()
     install_quit_handlers(loop, a.quit)
-    loop.add_reader(sys.stdin.fileno(), a.on_stdin)
+    tty = sys.stdin.isatty()
+    if tty:
+        loop.add_reader(sys.stdin.fileno(), a.on_stdin)
     try:
         return await a.run()
     finally:
@@ -706,13 +796,20 @@ async def amain():
                                       source=str(a.log_path), extra={"goal": a.goal})
                 print(map_line)
             a.log(event="summary", drift=a.drift.summary(), map=map_line)
-        if a.viz:
+        if a.viz and not args.no_hold and tty:
             a.quit.clear()
             say(f"Run over; viewer still up at {a.viz.url}  - ESC / Ctrl+C to close it. "
                 f"Replay later: ./run.sh viz {a.log_path}")
             await a.quit.wait()
-        loop.remove_reader(sys.stdin.fileno())
+        if tty:
+            loop.remove_reader(sys.stdin.fileno())
 
 
 if __name__ == "__main__":
-    run_app(amain)
+    if sys.stdin.isatty():
+        run_app(amain)
+    else:                                   # headless (e.g. started from a script): Ctrl+C / SIGINT still stop him
+        try:
+            sys.exit(asyncio.run(amain()))
+        except KeyboardInterrupt:
+            sys.exit(130)

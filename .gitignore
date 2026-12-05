@@ -10,3 +10,4 @@ models/*.pt
 models/*.onnx
 models/*.onnx.json
 .venv-slam/
+tests/last_run.jsonl
