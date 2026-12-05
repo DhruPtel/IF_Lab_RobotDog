@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Walk straight up a flight of stairs in front of him, then a few steps, then stop.
+"""Walk straight up (or, with --down, down) a flight of stairs in front of him, then a few steps, then stop.
 
   ./run.sh stairs [--viz]
 
@@ -10,8 +10,9 @@ speed he actually walks at, and decides when he is done from his height (lidar o
   - climbing: body height rising (> CLIMB_START_M above the start)
   - top: height has not risen for LEVEL_RUN_M of travel -> walk AFTER_TOP_M more -> stop
 Stops by itself if forward progress stalls (a foot caught on a step, or a wall), after
-MAX_DIST_M / MAX_TIME_S, on ESC / Ctrl+C, or on telemetry loss. Never use it for stairs
-going DOWN.
+MAX_DIST_M / MAX_TIME_S, on ESC / Ctrl+C, or on telemetry loss.
+--down: start at the top, facing down; descent detected by nose-down pitch, 0.25 m/s on the
+stairs. Have a spotter at the bottom.
 """
 import argparse
 import asyncio
@@ -24,6 +25,7 @@ from pathlib import Path
 
 SPEED = 0.3            # m/s on the flat (below ~0.2 he steps in place)
 CLIMB_SPEED = 0.4      # while pitched up: a firmer push (12-04: stalled on the last step at 0.3)
+DESCEND_SPEED = 0.35   # going down (12-04: 0.25 crept at ~0.04 m/s and stalled two-thirds down)
 # 12-04 first try: his height reading DROPPED 5-10 cm on the stairs while he pitched nose-up
 # 17-25 deg, so climbing is detected from pitch (IMU rpy[1], negative = nose up), not height.
 CLIMB_PITCH_DEG = 8.0  # nose up more than this = on the stairs
@@ -87,7 +89,9 @@ async def main(args):
         hist = []
         t0 = time.monotonic()
         tick = 1.0 / r.rate_hz()
-        mark(f"STAIRS  run-up: walking straight at {SPEED} m/s")
+        down = args.down
+        word = "descending" if down else "climbing"
+        mark(f"STAIRS {'DOWN' if down else 'UP'}  run-up: walking straight at {SPEED} m/s")
         result = None
         while True:
             await nav.pause(tick)
@@ -96,20 +100,21 @@ async def main(args):
             d = math.hypot(x - x0, y - y0)
             rise = z - z0
             nose_up = 0.0 if nav.pitch is None else -math.degrees(nav.pitch)   # + = nose up
-            if phase == "run-up" and nose_up > CLIMB_PITCH_DEG:
+            tilt = -nose_up if down else nose_up          # + = into the stairs' direction
+            if phase == "run-up" and tilt > CLIMB_PITCH_DEG:
                 phase = "climbing"
                 hist = []
-                mark(f"CLIMBING  at {d:.2f} m (nose up {nose_up:.0f} deg)")
+                mark(f"{word.upper()}  at {d:.2f} m (nose {'down' if down else 'up'} {abs(nose_up):.0f} deg)")
             if phase == "climbing":
-                if nose_up < LEVEL_PITCH_DEG:
+                if tilt < LEVEL_PITCH_DEG:
                     level_since = level_since or now
                     if now - level_since >= LEVEL_HOLD_S:
                         phase, top_at = "top", d
-                        mark(f"TOP  at {d:.2f} m - {AFTER_TOP_M} m more, then stop")
+                        mark(f"{'BOTTOM' if down else 'TOP'}  at {d:.2f} m - {AFTER_TOP_M} m more, then stop")
                 else:
                     level_since = None
             if phase == "top" and d - top_at >= AFTER_TOP_M:
-                result = f"done: up the stairs, walked {d:.2f} m in all"
+                result = f"done: {'down' if down else 'up'} the stairs, walked {d:.2f} m in all"
                 break
             win_s, win_m = (CLIMB_STALL_S, CLIMB_STALL_M) if phase == "climbing" else (STALL_S, STALL_M)
             hist.append((now, d))
@@ -123,7 +128,8 @@ async def main(args):
                 break
             e = math.atan2(math.sin(yaw0 - nav.yaw), math.cos(yaw0 - nav.yaw))
             zc = 0.0 if abs(e) < math.radians(1.5) else math.copysign(min(max(K_YAW * abs(e), Z_MIN), Z_MAX), e)
-            r.drive(CLIMB_SPEED if phase == "climbing" else SPEED, 0, zc)
+            on_stairs = CLIMB_SPEED if not down else DESCEND_SPEED
+            r.drive(on_stairs if phase == "climbing" else SPEED, 0, zc)
             if len(rows) % 3 == 0:
                 rows.append([round(now - t0, 2), round(d, 3), round(rise, 3), phase,
                              round(nose_up, 1)])
@@ -152,5 +158,6 @@ async def main(args):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Walk up the stairs ahead, a few steps more, stop.")
     ap.add_argument("--viz", action="store_true")
+    ap.add_argument("--down", action="store_true", help="go DOWN the stairs ahead (start at the top, facing down)")
     ap.add_argument("--mode"), ap.add_argument("--ip")
     sys.exit(asyncio.run(main(ap.parse_args())))

@@ -18,7 +18,7 @@
 #   ./run.sh doortest [--scan-only]   scan room, list objects + doors (lidar), confirm, go through (doortest.py)
 #   ./run.sh slam runs/<ts>-record.sensors   offline loop-closure SLAM on a recording (slam.py; uses .venv-slam)
 #   ./run.sh walk [--dist M] [--viz]   guarded straight walk: stops for walls in his lane and bumps (walk.py)
-#   ./run.sh stairs [--viz]   walk UP the stairs ahead, a few steps more, stop (stairs.py) - never for stairs down
+#   ./run.sh stairs [--down] [--viz]   walk up (or --down) the stairs ahead, a few steps more, stop (stairs.py)
 #   ./run.sh say ["text"]   text to speech through the dog's speaker; no motion (say.py)
 # Extra args pass through, e.g.  ./run.sh drive --mode ap
 #                                ./run.sh probe --mode sta --ip 172.20.10.11
