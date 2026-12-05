@@ -33,8 +33,9 @@ from mapping import OBSTACLE_BAND_M, OCCUPIED, occupancy_grid, quat_yaw, voxel_k
 
 # ─── Configuration ───────────────────────────────────────────────────
 BODY_LENGTH_M = 0.70     # Go2 spec 700 x 310 x 400 mm (standing)
-BODY_WIDTH_M = 0.31
-SIDE_MARGIN_M = 0.05     # per side, for gait sway; clearance corridor = 0.31 + 2*0.05 = 0.41 m
+BODY_WIDTH_M = 0.36     # 0.31 m body (spec) but the legs splay wider when walking: at 0.31 his back
+                        # legs scraped door frames (12-04: 3 passes stopped at 0.000-0.002 m side clearance)
+SIDE_MARGIN_M = 0.03     # per side, for gait sway; clearance corridor = 0.36 + 2*0.03 = 0.42 m
 GAP_PROBE_M = 1.5        # gap_width looks this far to each side (gaps up to ~3 m)
 LIDAR_STALE_S = 2.0      # refuse to measure from a lidar window older than this
 # ─────────────────────────────────────────────────────────────────────
@@ -50,11 +51,11 @@ class Snapshot:
     """One lidar window + the dog's pose, ready to query. Cheap to build
     (one occupancy_grid call on ~20k points)."""
 
-    def __init__(self, points, res, x, y, yaw):
+    def __init__(self, points, res, x, y, yaw, body_z=None):
         self.res = float(res)
         self.x, self.y, self.yaw = float(x), float(y), float(yaw)
         keys = voxel_keys(points, self.res)
-        img, meta = occupancy_grid(keys, self.res, band=OBSTACLE_BAND_M)
+        img, meta = occupancy_grid(keys, self.res, band=OBSTACLE_BAND_M, body_z=body_z, body_xy=(self.x, self.y))
         if img is None:
             raise RangingUnavailable("lidar window has too few points to build a grid")
         self.meta = meta
@@ -67,6 +68,7 @@ class Snapshot:
         c, s = math.cos(yaw), math.sin(yaw)
         a, b = dx * c + dy * s, -dx * s + dy * c
         inside = (np.abs(a) <= BODY_LENGTH_M / 2) & (np.abs(b) <= BODY_WIDTH_M / 2)
+        self.a_all, self.b_all = a, b          # unfiltered, for gap_pass's contact check
         self.a, self.b = a[~inside], b[~inside]
         self.r = np.hypot(self.a, self.b)
         self.theta = np.degrees(np.arctan2(self.b, self.a))      # bearing of each cell, +left
@@ -161,17 +163,36 @@ class Snapshot:
         best = None
         for s in np.arange(0.0, max(end, 0.0) + 1e-9, self.res / 2):
             sl = np.abs(u - s) <= BODY_LENGTH_M / 2
-            left, right = v[sl & (v > 0)], -v[sl & (v < 0)]
-            if len(left) and len(right):
-                w = float(left.min() + right.min())
+            li, ri = np.flatnonzero(sl & (v > 0)), np.flatnonzero(sl & (v < 0))
+            if len(li) and len(ri):
+                # innermost cell each side; among near-ties (thick wall: both faces of
+                # a jamb) the one nearest the dog, so the jamb line is the entry face
+                li = li[v[li] <= v[li].min() + self.res / 2]
+                ri = ri[v[ri] >= v[ri].max() - self.res / 2]
+                li, ri = li[np.argmin(u[li])], ri[np.argmin(u[ri])]
+                w = float(v[li] - v[ri])
                 if best is None or w < best[0]:
-                    best = (w, float(s), float(left.min()), float(right.min()))
+                    best = (w, float(s), float(v[li]), float(-v[ri]), li, ri)
         rnd = lambda x: None if x is None else round(x, 3)  # noqa: E731
         if best is None:
             return {"width_m": None, "at_m": None, "left_m": None, "right_m": None,
-                    "blocked_at_m": rnd(blocked)}
+                    "blocked_at_m": rnd(blocked), "left_ab": None, "right_ab": None}
+        # the two cells that set the width (the jambs), back in the dog frame (a ahead, b left)
+        t = math.radians(bearing_deg)
+        c, s_ = math.cos(t), math.sin(t)
+        ab = lambda i: (float(u[i] * c - v[i] * s_), float(u[i] * s_ + v[i] * c))  # noqa: E731
         return {"width_m": rnd(best[0]), "at_m": rnd(best[1]), "left_m": rnd(best[2]),
-                "right_m": rnd(best[3]), "blocked_at_m": rnd(blocked)}
+                "right_m": rnd(best[3]), "blocked_at_m": rnd(blocked),
+                "left_ab": ab(best[4]), "right_ab": ab(best[5])}
+
+    def to_odom(self, a, b):
+        """Dog-frame (a ahead, b left) -> odom (x, y)."""
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        return self.x + a * c - b * s, self.y + a * s + b * c
+
+    def odom_cells(self):
+        """All occupied cell centres (incl. any inside the body outline) in odom x, y."""
+        return self.to_odom(self.a_all, self.b_all)
 
     def gap_width(self, bearing_deg):
         return self.gap(bearing_deg)["width_m"]
@@ -205,8 +226,8 @@ class Ranger:
         if not (self.nav.pose_ok() and self.nav.pose_q is not None):
             raise RangingUnavailable("no lidar odometry pose (rt/utlidar/robot_pose) - "
                                      "can't place the lidar map relative to the dog")
-        (x, y, _), q = self.nav.pose3()
-        return Snapshot(self.points, self.res, x, y, quat_yaw(q))
+        (x, y, z), q = self.nav.pose3()
+        return Snapshot(self.points, self.res, x, y, quat_yaw(q), body_z=z)
 
     def range_at(self, bearing_deg, fov_deg=10):
         return self.snapshot().range_at(bearing_deg, fov_deg)

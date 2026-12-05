@@ -7,3 +7,6 @@ __pycache__/
 unitree_webrtc_connect/
 plan.json
 models/*.pt
+models/*.onnx
+models/*.onnx.json
+.venv-slam/

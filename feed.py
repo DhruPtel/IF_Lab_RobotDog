@@ -173,6 +173,8 @@ class LiveFeed:
                     continue
                 t = time.time()
                 xyz, q = p
+                if self.vmap is not None:
+                    self.vmap.body_z, self.vmap.body_xy = xyz[2], (xyz[0], xyz[1])   # floor reference
                 if self.drift:
                     self.drift.update(t, xyz[0], xyz[1], quat_yaw(q))
                 if self.viz:

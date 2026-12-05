@@ -5,6 +5,8 @@ Keys:  W/S  forward/back     A/D  left/right     Q/E  turn left/right
        1/2/3/4  turn to heading 0/90/180/270 (clockwise from where he faced at start)
        [ / ]    turn exactly 90 deg left / right (closed loop on the IMU, +-1.5 deg)
        M  how far is everything (lidar sweep)    N  nearest obstacle
+       G  pass the gap straight ahead (gap_pass.py; SPACE or a drive key cancels)
+       H  measure the gap ahead only (what G would do; no motion)
        U  MoonWalk   I  Pose (toggle)   O  Dance1   B  obstacle avoidance on/off
        + / -  drive speed up/down    R  TrotRun on/off    L  cycle speed level
        SPACE  zero all (also leaves Pose, cancels a turn)   ESC or Ctrl+C  StopMove and quit
@@ -17,6 +19,8 @@ import asyncio
 import json
 import sys
 import time
+from datetime import datetime
+from pathlib import Path
 
 from robot import (
     SPORT_CMD,
@@ -31,6 +35,7 @@ from robot import (
 )
 import robot as robotmod
 from nav import Nav, TelemetryLost
+from gap_pass import GapPass
 from ranging import Ranger, RangingUnavailable
 
 # ─── Configuration ───────────────────────────────────────────────────
@@ -117,6 +122,9 @@ class Teleop:
             if k in ("m", "n"):
                 self.start_range(k)
                 continue
+            if k in ("g", "h"):
+                self.start_gap(dry_run=(k == "h"))
+                continue
             if k == " ":
                 self.cmd = {"x": 0.0, "y": 0.0, "z": 0.0}
                 if self.posed:
@@ -197,6 +205,49 @@ class Teleop:
         except QuitRequested:
             return
         self.streaming = True                     # finished or aborted: back to the keys
+
+    # ── G: pass the gap ahead (uses the turn_task slot so SPACE / drive keys cancel it)
+    def start_gap(self, dry_run=False):
+        if self.posed:
+            self.notify("In Pose - press i or SPACE to leave Pose first")
+            return
+        if self.turn_task and not self.turn_task.done():
+            self.notify("busy - a turn or gap pass is already running (SPACE cancels it)")
+            return
+        self.cmd = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.streaming = False
+        self.turn_task = asyncio.ensure_future(self.run_gap(dry_run))
+
+    async def run_gap(self, dry_run=False):
+        try:
+            await self.ensure_lidar()
+            r = await GapPass(self.nav, self.ranger, self.robot).run(0.0, progress=self.notify, dry_run=dry_run)
+            self.notify(f"PASS {r['result'].upper()}: {r['reason']}  (opening {r.get('width_m')} m, "
+                        f"start offset {r.get('start_offset_m')} m, closest side {r.get('min_side_clearance_m')} m)")
+            if dry_run:
+                self.streaming = True
+                return
+            Path("runs").mkdir(exist_ok=True)
+            with (Path("runs") / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-gappass.json")).open("w") as f:
+                json.dump({"avoid": self.robot.avoid_on, **r}, f)
+        except asyncio.CancelledError:
+            self.robot.drive(0, 0, 0)
+            raise
+        except (RangingUnavailable, RuntimeError, TelemetryLost) as e:
+            self.robot.drive(0, 0, 0)
+            self.notify(f"PASS aborted: {e}")
+        except QuitRequested:
+            return
+        self.streaming = True
+
+    async def ensure_lidar(self):
+        if not self.lidar_on:
+            self.lidar_on = True
+            self.robot.start_lidar(lambda pts, meta: self.ranger.on_lidar(pts, meta.get("resolution") or 0.05))
+            self.notify("lidar on - waiting for the first scan...")
+            end = time.monotonic() + LIDAR_WAIT_S
+            while self.ranger.msgs == 0 and time.monotonic() < end:
+                await asyncio.sleep(0.1)
 
     # ── lidar: M sweep, N nearest ───────────────────────────────────
     def start_range(self, key):
@@ -399,7 +450,8 @@ class Teleop:
         tricks = "  ".join(f"{k.upper()}={n}" for k, n in self.actions.items())
         print(f"\n>>> READY - W/S A/D Q/E drive, SPACE stop, B avoidance, +/- speed, "
               f"R run, L level, ESC quit, {tricks}")
-        print("    1/2/3/4 heading 0/90/180/270, [ ] exact 90 left/right, M ranges, N nearest <<<")
+        print("    1/2/3/4 heading 0/90/180/270, [ ] exact 90 left/right, M ranges, N nearest, "
+              "G pass gap ahead, H measure gap only <<<")
         await self.drive_loop()
         return 0
 

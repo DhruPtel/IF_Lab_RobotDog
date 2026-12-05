@@ -15,6 +15,10 @@
 #   ./run.sh fov       superseded FOV cross-check; stands and turns (fov.py)
 #   ./run.sh speedcal  does move(T) cover speed*T? walks forward per SPACE (speedcal.py)
 #   ./run.sh camdist --height 0.XX   camera-only distance experiment; stands, no walking (camdist.py)
+#   ./run.sh doortest [--scan-only]   scan room, list objects + doors (lidar), confirm, go through (doortest.py)
+#   ./run.sh slam runs/<ts>-record.sensors   offline loop-closure SLAM on a recording (slam.py; uses .venv-slam)
+#   ./run.sh walk [--dist M] [--viz]   guarded straight walk: stops for walls in his lane and bumps (walk.py)
+#   ./run.sh say ["text"]   text to speech through the dog's speaker; no motion (say.py)
 # Extra args pass through, e.g.  ./run.sh drive --mode ap
 #                                ./run.sh probe --mode sta --ip 172.20.10.11
 set -euo pipefail
@@ -22,10 +26,10 @@ cd "$(dirname "$(readlink -f "$0")")"
 source .venv/bin/activate
 cmd=drive
 case "${1:-}" in
-  drive|agent|record|four|avoidtest|ready|check|probe|viz|ranges|fov|speedcal|camdist|camcal|turntest) cmd=$1; shift ;;
+  drive|agent|record|four|avoidtest|ready|check|probe|viz|ranges|fov|speedcal|camdist|camcal|turntest|say|slam|doortest|walk) cmd=$1; shift ;;
   ""|-*) ;;                      # no command, or only flags (./run.sh --avoid): drive
   *) echo "run.sh: unknown command '$1' - not starting anything (drive.py would stand the dog up)." >&2
-     echo "commands: drive agent record four avoidtest ready check probe viz ranges fov speedcal camdist camcal turntest" >&2
+     echo "commands: drive agent record four avoidtest ready check probe viz ranges fov speedcal camdist camcal turntest say slam doortest walk" >&2
      exit 2 ;;
 esac
 case "$cmd" in
@@ -44,6 +48,10 @@ case "$cmd" in
   camdist)   script=camdist.py ;;
   camcal)    script=camcal.py ;;
   turntest)  script=turntest.py ;;
+  say)       script=say.py ;;
+  slam)      script=slam.py ;;
+  doortest)  script=doortest.py ;;
+  walk)      script=walk.py ;;
 esac
 # If the script is killed hard, put the terminal back to normal anyway.
 trap 'stty sane 2>/dev/null || true' EXIT

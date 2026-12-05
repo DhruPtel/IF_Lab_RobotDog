@@ -17,6 +17,8 @@ Manual tool-use loop. Tools:
                               range_obstacle next to ours, for comparison)
   nearest_obstacle()          bearing + distance of the closest lidar obstacle
   gap_width(bearing)          width of the opening that way, and whether the body fits
+  pass_gap(bearing)           walk through that opening in one closed-loop manoeuvre
+                              (gap_pass.py: square up, centre on it, creep through)
   objects()                   YOLO labels + bearing + lidar distance (vision.py); offered
                               only once the camera is calibrated (./run.sh camcal)
   trick(name)                 hello / dance / stretch / sit / stand
@@ -49,6 +51,8 @@ from feed import LiveFeed, Recorder
 from llm import ApiFatal, describe, loud, make_client, preflight
 from mapping import OBSTACLE_BAND_M, DriftTracker, VoxelMap, export_map
 from nav import Nav, TelemetryLost, loud_telemetry
+from gap_pass import GapPass
+from walk import guarded_forward
 from ranging import BODY_LENGTH_M, CORRIDOR_M, Ranger, RangingUnavailable
 from vision import CAMERA, FovNotMeasured, Vision
 from robot import (
@@ -88,6 +92,13 @@ Measuring distance - measure, don't estimate from the image:
 - Bearings work like turn(): degrees relative to where the dog faces now, positive = right, negative = left. To head toward something at bearing B, turn(B).
 - Distances are from the dog's centre; its nose is {nose} m ahead of that. walking_clearance_m is how far the nose can go after turning to face that bearing. For a sidestep, the room you have is about obstacle_m - 0.2.
 - A doorway is passable only if gap_width says fits (the body needs {corridor} m).
+- openings() lists the gaps the lidar map shows around you (doorways first): bearing, distance, width. It only knows what the lidar has seen, so scan first (look in 4 directions turns you and fills the map), and confirm with the camera which one is the real door.
+- FINDING THE DOOR: if the camera does not show the doorway, do NOT scan blindly. Call openings() first and turn toward the nearest candidate with kind "door" by its bearing (turn(bearing) - that is the short way round), then look(). Only if no "door" candidate exists, scan with look(turn_first=90) steps. Close to a wall or door frame the camera may show only wall: the lidar still knows where the opening is.
+- TO EXIT THROUGH A DOOR: as soon as the camera shows the doorway roughly in front of you (anywhere in the image), call go_through_door(). It finds the opening nearest straight ahead with the lidar, walks up to it, goes through and continues into clear space. Do NOT pick bearings from openings() for a door you can see - go_through_door() does that. If the door is not in view, turn (look(turn_first=...)) until it is.
+- NEVER choose an opening you have not seen as a doorway in the camera. In a furnished room the lidar lists many "doors" that are really gaps between chairs or stands. The real one is the opening that is in your CURRENT camera view: turn until the doorway is in the middle of the image, then call openings() and use the candidate marked in_view (|bearing| <= 30); if none is in view, walk toward the doorway you see and measure again.
+- To leave a room: 1) look around (look(turn_first=90) x4) and find the door in the images; 2) face it, then openings() and take the in_view candidate; 3) turn to its bearing; 4) if it is more than about 2 m away, move("forward") toward it (forward moves are guarded: they stop by themselves for a wall or object in your lane and report it); 5) pass_gap(0) to go through; 6) after you are through, check range_at(0) and keep walking only into clear space.
+- Forward moves stop by themselves ~0.3 m before anything in your lane and if you bump into something; door frames beside you do not stop them. If a forward move reports a wall or "did not move", that direction is really blocked: turn or sidestep, don't repeat it.
+- To go THROUGH a doorway or any tight gap, use pass_gap(bearing) instead of move(): it squares up to the opening, centres on it and creeps through, correcting from the lidar several times a second, and stops by itself if it gets too close to anything. Get within about 2 m of the opening and roughly facing it first. If it refuses or stops, read the reason; don't force the gap with move().
 - Limits: the lidar sees about 3 m, and only things {band_lo}-{band_hi} m above the floor; it misses glass, very low objects, and overhangs. null means nothing seen in range, not proven clear - especially behind the dog, where the lidar does not look. Use the camera to tell what things are.
 {objects}
 Keep moving. Your default is to walk, not to stop:
@@ -127,6 +138,13 @@ TOOLS = [
     {"name": "nearest_obstacle", "description": "Bearing (positive = right) and distance of the closest obstacle the lidar sees.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "gap_width", "description": "Width of the opening (doorway, gap between objects) the dog would walk through heading toward bearing_deg (positive = right), and whether its body fits.",
+     "input_schema": {"type": "object", "properties": {"bearing_deg": {"type": "number"}},
+                      "required": ["bearing_deg"]}},
+    {"name": "go_through_door", "description": "Use when the doorway is visible in the current camera image, roughly ahead. Finds the lidar opening nearest straight ahead (within 30 deg), walks up to it if it is far, passes through it (square up, centre, walk through) and then walks on up to 1.5 m into clear space. Reports what it did, or why it could not.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "openings", "description": "Gaps around the dog from the lidar map: kind (door = both sides are walls; gap = between other things), width_m, distance_m, bearing_deg (positive = right, like turn()), in_view (within the camera's view, |bearing| <= 30). In-view candidates first. Only what the lidar has seen so far. Use it to measure the doorway you SEE in the camera, not to pick one blind.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "pass_gap", "description": "Walk through the opening (doorway, gap between furniture) at bearing_deg (positive = right) in one careful manoeuvre: turns square to it, sidesteps onto its centre line, creeps through slowly while re-centring from the lidar, and stops when the whole body is through. Refuses without moving if the opening is too narrow, over 2.5 m away, or the dog is too close to line up. Stops early (and says why) if anything comes too close.",
      "input_schema": {"type": "object", "properties": {"bearing_deg": {"type": "number"}},
                       "required": ["bearing_deg"]}},
     {"name": "trick", "description": "Perform a built-in move: hello (wave), dance, stretch, sit, stand (stand back up after sit).",
@@ -174,6 +192,8 @@ class Agent:
         self.ranger = Ranger(self.nav)
         self.vision = Vision(self.robot, self.ranger)    # YOLO loads lazily / in run()
         self.client = make_client()
+        from camcheck import CameraConfirm
+        self.confirm = CameraConfirm(self.nav, self.client, log=self.log, say=say)   # lidar stop -> camera check
         self.start_pos = None
         self.last_pose_pos = None
         self.finished = None
@@ -221,6 +241,20 @@ class Agent:
             vec = {"forward": (v, 0), "left": (0, v), "right": (0, -v)}.get(direction)
             if vec is None:
                 return f"Unknown direction {direction!r}; use forward, left or right.", "bad direction"
+            if direction == "forward" and not self.avoid:
+                # guarded: heading held, stops for a wall/object in his lane and on a bump
+                try:
+                    await self.ensure_lidar()
+                    r = await guarded_forward(self.nav, self.ranger, self.robot, seconds=secs, speed=v, viz=self.viz, confirm=self.confirm)
+                except RangingUnavailable as e:
+                    return f"Not moved: lidar unavailable ({e}).", "no lidar"
+                self.log(event="walk", seconds=secs, **r)
+                msg = {"done": f"Walked forward {r['walked_m']:.2f} m.",
+                       "wall": f"Stopped after {r['walked_m']:.2f} m: {r['reason']}.",
+                       "bumped": f"Stopped after {r['walked_m']:.2f} m: {r['reason']}. Something is in the way.",
+                       "refused": f"Did not move: {r['reason']}. Turn or sidestep to a clear lane first.",
+                       "lidar": f"Stopped after {r['walked_m']:.2f} m: {r['reason']}."}[r["result"]]
+                return msg, f"forward {r['result']} {r['walked_m']:.2f} m"
             end = time.monotonic() + secs
             while time.monotonic() < end:
                 self.robot.drive(vec[0], vec[1], 0)
@@ -244,6 +278,41 @@ class Agent:
             return json.dumps(out), f"moved {moved:.2f} m, from start {from_start:.2f} m"
         if name == "objects":
             return await self.objects_tool()
+        if name == "go_through_door":
+            try:
+                await self.ensure_lidar()
+                return await self.go_through_door()
+            except RangingUnavailable as e:
+                return f"Lidar unavailable: {e}. Nothing moved.", "unavailable"
+        if name == "openings":
+            try:
+                await self.ensure_lidar()
+                return self.openings_tool()
+            except RangingUnavailable as e:
+                return f"Lidar unavailable: {e}.", "unavailable"
+        if name == "pass_gap":
+            b = float(args.get("bearing_deg", 0))
+            try:
+                await self.ensure_lidar()
+                # use the SAME opening openings()/the map sees near that bearing (its measured edges),
+                # instead of re-measuring along the ray and locking onto other edges (12-04: 3 of 6 refusals)
+                jambs, b_use = None, b
+                found, _ = self._openings()
+                near = [d for d in found if abs(((d["bearing_deg"] - b) + 180) % 360 - 180) <= 20]
+                if near:
+                    d = min(near, key=lambda d: abs(((d["bearing_deg"] - b) + 180) % 360 - 180))
+                    say(f"PASS  using the mapped opening {d['width_m']} m wide at {d['bearing_deg']:+.0f} deg")
+                    content, summary = await self._pass_opening(d)   # approach square if skewed, then through
+                    return content, summary
+                r = await GapPass(self.nav, self.ranger, self.robot, viz=self.viz, confirm=self.confirm).run(
+                    b_use, progress=say, jambs=jambs)
+            except RangingUnavailable as e:
+                return f"pass_gap unavailable: {e}. Nothing moved.", f"unavailable: {e}"
+            self.log(event="pass_gap", bearing_deg=b, avoid=self.avoid, **r)
+            brief = {k: v for k, v in r.items() if k not in ("trace", "trace_cols")}
+            if self.avoid and r["result"] == "stopped":
+                brief["note"] = "obstacle avoidance is on and may refuse narrow gaps"
+            return json.dumps(brief), f"{r['result']}: {r['reason']}"
         if name in RANGE_TOOLS:
             try:
                 await self.ensure_lidar()
@@ -265,6 +334,119 @@ class Agent:
             self.finished = str(args.get("reason", ""))
             return "Run ended.", self.finished
         return f"Unknown tool {name!r}.", "unknown tool"
+
+    def _openings(self):
+        import doortest
+        from mapping import VoxelMap, quat_yaw
+        (x, y, z), q = self.nav.pose3()
+        vm = self.vmap
+        if vm is None or len(vm) == 0:
+            vm = VoxelMap()
+            vm.add(self.ranger.points, self.ranger.res)
+        vm.body_z, vm.body_xy = z, (x, y)
+        return doortest.find_doors(vm.points().astype("float64"), vm.res, x, y, quat_yaw(q),
+                                   doortest.obstacles(vm), body_z=z), (x, y, quat_yaw(q))
+
+    async def go_through_door(self):
+        """The door is in front of him (the model saw it): take the opening nearest straight
+        ahead, approach if far, pass_gap through it, walk on into clear space."""
+        from gap_pass import BODY_WIDTH_M as BW, MIN_SIDE_M
+        found, (x, y, yaw) = self._openings()
+        ahead = [d for d in found if abs(d["bearing_deg"]) <= 30 and d["width_m"] >= BW + 2 * MIN_SIDE_M]
+        if not ahead:
+            # the camera sees a doorway the lidar doesn't (glass, very wide, or he's already in it):
+            # walk straight ahead, the camera confirming any lidar stop, bump stop on
+            w = await guarded_forward(self.nav, self.ranger, self.robot, dist=1.5, speed=self.speed, say=say,
+                                      viz=self.viz, confirm=self.confirm)
+            self.log(event="go_through_door", fallback="camera-guided", walk=w)
+            near = ", ".join(f"{d['width_m']}m@{d['bearing_deg']:+.0f}" for d in found[:5]) or "none"
+            return (f"No lidar opening ahead (seen: {near}) - walked straight on the camera's word: "
+                    f"{w['result']} after {w['walked_m']} m ({w['reason']})."), f"camera-guided {w['result']}"
+        door = min(ahead, key=lambda d: abs(d["bearing_deg"]) + 10 * (d["kind"] != "door"))
+        return await self._pass_opening(door)
+
+    async def _pass_opening(self, door):
+        """Through one mapped opening: walk to STAGE_M square in front of it if it's skewed or
+        far, face it, pass_gap with its measured edges, walk on into clear space. Used by
+        go_through_door() and pass_gap()."""
+        steps = [f"opening {door['width_m']} m wide, {door['distance_m']} m away at {door['bearing_deg']:+.0f} deg"]
+        say(f"DOOR  {steps[0]}")
+        if door["skew_deg"] > 25 or door["distance_m"] > 2.2:
+            # off to the side or far: walk to the point STAGE_M straight out in front of the
+            # door, face it square, re-measure (what got him into the doorway at 15:01)
+            import numpy as np
+            from mapping import quat_yaw
+            STAGE_M = 1.1
+            C, n = np.array(door["centre_xy"]), np.array(door["_n"])
+            S = C - n * STAGE_M
+            for leg in range(3):                              # re-aim: turns can land ~10 deg short (12-04)
+                (px, py, _), q = self.nav.pose3()
+                yaw = quat_yaw(q)
+                d = S - np.array([px, py])
+                if float(np.hypot(*d)) <= 0.12:
+                    break
+                turn = -math.degrees(math.atan2(math.sin(math.atan2(d[1], d[0]) - yaw), math.cos(math.atan2(d[1], d[0]) - yaw)))
+                await self.nav.turn_by(turn)
+                r = await guarded_forward(self.nav, self.ranger, self.robot, dist=float(np.hypot(*d)), speed=self.speed,
+                                          say=say, viz=self.viz, confirm=self.confirm)
+                steps.append(f"to the spot in front (leg {leg + 1}): {r['result']} after {r['walked_m']} m")
+                if r["result"] != "done":
+                    break
+            (px, py, _), q = self.nav.pose3()
+            yaw = quat_yaw(q)
+            face = -math.degrees(math.atan2(math.sin(math.atan2(n[1], n[0]) - yaw), math.cos(math.atan2(n[1], n[0]) - yaw)))
+            await self.nav.turn_by(face)
+            steps.append(f"faced the door ({face:+.0f} deg)")
+            found, (x, y, yaw) = self._openings()
+            near = [d_ for d_ in found if np.hypot(*(np.array(d_["centre_xy"]) - C)) < 0.45]
+            if near:
+                door = min(near, key=lambda d_: np.hypot(*(np.array(d_["centre_xy"]) - C)))
+            else:                                             # keep the same door, bearing from here
+                door = dict(door)
+                door["bearing_deg"] = -math.degrees(math.atan2(math.sin(math.atan2(C[1] - y, C[0] - x) - yaw),
+                                                               math.cos(math.atan2(C[1] - y, C[0] - x) - yaw)))
+        if False:                                             # (old: walk up first, far doors only)
+            await self.nav.turn_by(door["bearing_deg"])
+            r = await guarded_forward(self.nav, self.ranger, self.robot, dist=door["distance_m"] - 1.4, speed=self.speed,
+                                      say=say, viz=self.viz, confirm=self.confirm)
+            steps.append(f"approach: {r['result']} after {r['walked_m']} m")
+            if r["result"] not in ("done",):
+                self.log(event="go_through_door", steps=steps)
+                return "; ".join(steps) + ". Stopped on the way to the door.", "approach stopped"
+            found, (x, y, yaw) = self._openings()
+            ahead = [d for d in found if abs(d["bearing_deg"]) <= 40 and d["width_m"] >= BW + 2 * MIN_SIDE_M]
+            if not ahead:
+                self.log(event="go_through_door", steps=steps)
+                return "; ".join(steps) + ". Lost the opening after walking up; look again.", "lost door"
+            door = min(ahead, key=lambda d: abs(d["bearing_deg"]))
+        r = await GapPass(self.nav, self.ranger, self.robot, viz=self.viz, confirm=self.confirm).run(door["bearing_deg"], progress=say,
+                                                                                jambs=(door["_L"], door["_R"]))
+        steps.append(f"pass: {r['result']} ({r['reason']})")
+        self.log(event="pass_gap", bearing_deg=door["bearing_deg"], avoid=self.avoid, **r)
+        if r["result"] == "through":
+            w = await guarded_forward(self.nav, self.ranger, self.robot, dist=1.5, speed=self.speed, say=say, viz=self.viz, confirm=self.confirm)
+            steps.append(f"after: walked {w['walked_m']} m ({w['result']}: {w['reason']})")
+        self.log(event="go_through_door", door={k: v for k, v in door.items() if not k.startswith("_")}, steps=steps)
+        return "; ".join(steps), f"{r['result']}"
+
+    def openings_tool(self):
+        import doortest
+        from mapping import VoxelMap, quat_yaw
+        (x, y, z), q = self.nav.pose3()
+        vm = self.vmap
+        if vm is None or len(vm) == 0:                  # no accumulated map: the latest window only
+            vm = VoxelMap()
+            vm.add(self.ranger.points, self.ranger.res)
+        vm.body_z, vm.body_xy = z, (x, y)
+        found = doortest.find_doors(vm.points().astype("float64"), vm.res, x, y, quat_yaw(q),
+                                    doortest.obstacles(vm), body_z=z)
+        found = [d for d in found if d["kind"] == "door"][:4] + [d for d in found if d["kind"] != "door"][:3]
+        out = [{**{k: v for k, v in d.items() if not k.startswith("_") and k != "walls"},
+                "in_view": abs(d["bearing_deg"]) <= 30} for d in found]
+        out.sort(key=lambda d: (not d["in_view"], d["kind"] != "door", d["distance_m"]))
+        self.log(event="openings", openings=out, pose=[x, y])
+        summ = ", ".join(f"{d['kind']} {d['width_m']}m@{d['bearing_deg']:+.0f} {d['distance_m']}m" for d in out) or "none"
+        return (json.dumps(out) if out else "No openings 0.55-2.6 m wide in the lidar map yet. Scan with look(turn_first=90), or move to see more."), summ
 
     async def objects_tool(self):
         """YOLO on the current frame + lidar distance per box. Bearings flipped

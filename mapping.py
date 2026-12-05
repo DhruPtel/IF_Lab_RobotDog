@@ -20,11 +20,27 @@ import numpy as np
 
 # ─── Configuration ───────────────────────────────────────────────────
 MAP_MAX_POINTS = 3_000_000   # stop adding past this; a room is ~100-300k voxels
-OBSTACLE_BAND_M = (0.15, 1.00)  # height above the floor that counts as an obstacle, used by
+OBSTACLE_BAND_M = (0.15, 0.55)  # height above the floor that counts as an obstacle (12-04: was 1.00; he is
+                                # ~0.40 m tall and passes under anything higher - a 0.75-0.9 m overhang
+                                # in the doorway stopped him with a clear lane). Used by
                                 # the grid, viz and ranging alike. Not 0.10: on the 11-15
                                 # recording the floor ahead of him reads 0.10 m high out to
                                 # ~1.2 m, which put a phantom wall 0.35 m in front of him.
 FLOOR_TOL_VOX = 1            # voxels within this many cells of the floor are "free floor"
+# Floor from the dog's own body height (2026-12-04). The old estimate - the most
+# populated layer below the median - picked a fake surface UNDER the floor (a
+# reflection that slopes from -0.10 m near him to -0.25 m at 2.5 m; the real floor
+# is flat at -0.05..+0.05). The real floor's top then read 0.15 m "high" and became
+# a wall touching his nose in every lane: he refused doorways that were clear for 2.6 m.
+STAND_BODY_Z_M = (0.20, 0.45)  # the floor top is this far below his body (pose z ~0.31 standing)
+FLOOR_DENSE_FRAC = 0.5         # a floor layer needs >= this fraction of the densest layer there
+FLOOR_NEAR_M = 1.5             # ... counted within this radius of him (elsewhere in the room a
+                               # dense layer at +0.10 m made the floor read 10 cm too high)
+OBST_SURE_M = 0.20             # an occupied voxel this high above the floor top is an obstacle on its own;
+OBST_LOW_MIN = 3               # lower ones need this many in a 3x3-pixel patch (12-04: two lone floor-noise
+                               # voxels at +0.10/+0.15 stopped him in a doorway with 2 m clear ahead)
+FLOOR_TOP_CLEAR_M = 0.10       # obstacle = at least this far above the floor TOP (its noise reads
+                               # up to +0.05); things lower than ~0.12 m are invisible
 PATH_STEP_M = 0.05           # path length only grows once he's this far from the last anchor
                              # (filters gait sway, which otherwise inflates the path)
 # Grid pixel values: ROS map_server convention, so grid.png opens in ROS tools as-is.
@@ -78,6 +94,8 @@ class VoxelMap:
         self._keys = None         # cached concatenation
         self.full = False
         self.messages = 0
+        self.body_z = None        # dog's body height in this frame (pose z), set by the feed/viewer
+        self.body_xy = None       # ... and where he is (the floor is measured around him)
 
     def __len__(self):
         return len(self.seen)
@@ -127,7 +145,27 @@ def estimate_floor(kz):
     return zmin + int(np.argmax(counts[:upto]))
 
 
-def occupancy_grid(keys, res, band=OBSTACLE_BAND_M):
+def floor_from_body(keys, res, body_z, body_xy=None):
+    """Floor TOP layer index: the highest dense layer between STAND_BODY_Z_M below the
+    body, counted within FLOOR_NEAR_M of body_xy if given. None if there's no dense
+    layer there (sitting, lifted, stairs)."""
+    lo = int(math.floor((body_z - STAND_BODY_Z_M[1]) / res))
+    hi = int(math.ceil((body_z - STAND_BODY_Z_M[0]) / res))
+    kz = keys[:, 2]
+    m = (kz >= lo) & (kz <= hi)
+    if body_xy is not None:
+        near = np.hypot(keys[:, 0] * res - body_xy[0], keys[:, 1] * res - body_xy[1]) <= FLOOR_NEAR_M
+        if (m & near).sum() >= 20:
+            m &= near
+    sel = kz[m]
+    if len(sel) < 20:
+        return None
+    counts = np.bincount(sel - lo, minlength=hi - lo + 1)
+    dense = np.flatnonzero(counts >= FLOOR_DENSE_FRAC * counts.max())
+    return lo + int(dense.max())
+
+
+def occupancy_grid(keys, res, band=OBSTACLE_BAND_M, body_z=None, body_xy=None):
     """Project voxels to a 2D grid at the voxel resolution.
 
     Returns (img, meta): img is HxW uint8 with OCCUPIED / FREE / UNKNOWN,
@@ -138,23 +176,41 @@ def occupancy_grid(keys, res, band=OBSTACLE_BAND_M):
     if keys is None or len(keys) < 50:
         return None, None
     kx, ky, kz = keys[:, 0], keys[:, 1], keys[:, 2]
-    floor = estimate_floor(kz)
-    lo = floor + max(1, int(math.ceil(band[0] / res)))
+    floor = floor_from_body(keys, res, body_z, body_xy) if body_z is not None else None
+    if floor is not None:                            # floor TOP from his body height (preferred)
+        lo = floor + max(1, int(math.ceil(FLOOR_TOP_CLEAR_M / res - 1e-9)))
+        floor_src = "body"
+    else:                                            # no pose: old densest-layer estimate
+        floor = estimate_floor(kz)
+        lo = floor + max(1, int(math.ceil(band[0] / res)))
+        floor_src = "densest layer"
     hi = floor + int(math.floor(band[1] / res))
     xmin, xmax, ymin, ymax = int(kx.min()), int(kx.max()), int(ky.min()), int(ky.max())
     w, h = xmax - xmin + 1, ymax - ymin + 1
     col = kx - xmin
     row = ymax - ky
     img = np.full((h, w), UNKNOWN, dtype=np.uint8)
-    is_floor = np.abs(kz - floor) <= FLOOR_TOL_VOX
+    is_floor = (kz <= floor + (0 if floor_src == "body" else FLOOR_TOL_VOX)) & (kz >= floor - 3 * FLOOR_TOL_VOX - 3)
     img[row[is_floor], col[is_floor]] = FREE
     is_obst = (kz >= lo) & (kz <= hi)
-    img[row[is_obst], col[is_obst]] = OCCUPIED      # obstacles win over floor
+    if floor_src == "body":                          # reject lone near-floor noise voxels
+        sure = is_obst & (kz >= floor + int(math.ceil(OBST_SURE_M / res - 1e-9)))
+        low = np.zeros((h, w), dtype=np.int32)
+        np.add.at(low, (row[is_obst & ~sure], col[is_obst & ~sure]), 1)
+        pad = np.pad(low, 1)
+        patch = sum(pad[1 + dr:1 + dr + h, 1 + dc:1 + dc + w] for dr in (-1, 0, 1) for dc in (-1, 0, 1))
+        keep = np.zeros((h, w), dtype=bool)
+        keep[row[sure], col[sure]] = True
+        keep |= (low > 0) & (patch >= OBST_LOW_MIN)
+        img[keep] = OCCUPIED
+    else:
+        img[row[is_obst], col[is_obst]] = OCCUPIED  # obstacles win over floor
     meta = {
         "resolution": res,
         "width": w, "height": h,
         "origin_xy": [(xmin - 0.5) * res, (ymin - 0.5) * res],
         "floor_z": round(floor * res, 3),
+        "floor_from": floor_src,
         "obstacle_band_m": list(band),
         "cells": {"occupied": int((img == OCCUPIED).sum()), "free": int((img == FREE).sum()),
                   "unknown": int((img == UNKNOWN).sum())},
@@ -279,7 +335,7 @@ def export_map(folder, vmap, drift=None, source=None, extra=None):
     folder.mkdir(parents=True, exist_ok=True)
     pts = vmap.points()
     write_ply(folder / "cloud.ply", pts, height_rgb(pts[:, 2]))
-    img, gmeta = occupancy_grid(vmap.keys(), vmap.res)
+    img, gmeta = occupancy_grid(vmap.keys(), vmap.res, body_z=vmap.body_z, body_xy=vmap.body_xy)
     if img is not None:
         Image.fromarray(img, mode="L").save(folder / "grid.png")
     meta = {

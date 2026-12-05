@@ -222,7 +222,9 @@ class Viz:
         threading.Thread(target=job, daemon=True).start()
 
     def _grid_job(self, t, keys, res, trail):
-        img, meta = occupancy_grid(keys, res)
+        zs = [p[2] for p in trail] or ([self.vmap.body_z] if self.vmap is not None and self.vmap.body_z is not None else [])
+        xy = (trail[-1][0], trail[-1][1]) if trail else (self.vmap.body_xy if self.vmap is not None else None)
+        img, meta = occupancy_grid(keys, res, body_z=float(np.median(zs)) if zs else None, body_xy=xy)
         if img is None:
             return
         self._t(t)                                      # rerun's time context is per thread
@@ -253,6 +255,30 @@ class Viz:
                                             show_labels=True))
 
     # ── agent ───────────────────────────────────────────────────────
+    def stop_reason(self, t, reason, points_xy=None, z=0.15, lane=None):
+        """Why a guarded motion stopped: the cells that triggered it as big red points
+        (odom x, y at height z), the lane it was checking (list of x, y), and the reason."""
+        try:
+            self._t(t)
+            if points_xy is not None and len(points_xy):
+                p = [(float(x), float(y), z) for x, y in points_xy]
+                rr.log("world/STOP/blockers", rr.Points3D(p, colors=[(255, 0, 0)], radii=[0.05]))
+            else:
+                rr.log("world/STOP/blockers", rr.Clear(recursive=False))
+            if lane is not None:
+                rr.log("world/STOP/lane", rr.LineStrips3D([[(float(x), float(y), z) for x, y in lane]],
+                                                          colors=[(255, 220, 0)], radii=[0.01]))
+            rr.log("agent/log", rr.TextLog(f"STOPPED: {reason}", level="WARN"))
+        except Exception:
+            pass
+
+    def clear_stop(self, t):
+        try:
+            self._t(t)
+            rr.log("world/STOP", rr.Clear(recursive=True))
+        except Exception:
+            pass
+
     def event(self, t, text, step=None, level="INFO"):
         self._t(t, step)
         rr.log("agent/log", rr.TextLog(text, level=level))
@@ -380,7 +406,7 @@ def replay(log_path, viz, drift=None, detect_every=0, hfov=None):
                     snap = None
                     if last_pts is not None and last_pose is not None:
                         snap = ranging.Snapshot(last_pts[0], last_pts[1], last_pose["p"][0], last_pose["p"][1],
-                                                quat_yaw(last_pose["q"]))
+                                                quat_yaw(last_pose["q"]), body_z=last_pose["p"][2])
                     dets = det.detect(img)
                     cam = vision.Camera.pinhole(hfov) if hfov is not None else vision.CAMERA
                     if cam is not None:

@@ -4,6 +4,8 @@
 
 How evidence is marked: **[data]** means we checked our own logs or code. **[src n]** is a cited source (list at the end). **[guess]** is our reasoning without a source or measurement behind it.
 
+> **Update 2026-12-04:** offline SLAM is now built (`slam.py`, `./run.sh slam`), at the user's request, ahead of the drift test. It follows path (a) below: own venv, offline on recordings, never in the live loop. Two findings from building it: MapClosures at its default 0.5 m (and even 0.1 m) density resolution finds **no features at room scale** (identical maps don't match), so proximity candidates from odometry do most of the work and MapClosures runs at 0.02 m as a second source; and KISS-SLAM's own voxel-map normals need several points per voxel, so normals are estimated with Open3D on our 5 cm voxels.
+
 ## TL;DR
 
 - **Visualization: stay on Rerun.** It does everything we need, needs only pip, needs no account, and is already working.

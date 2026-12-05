@@ -87,6 +87,12 @@ Sends **no** motion, stand or StopMove (only subscriptions, video on, lidar on).
 
 Telemetry silence is reported (`!! TELEMETRY SILENT`) but doesn't stop the recording: nothing here moves him.
 
+## SLAM (offline loop closure on a recording)
+```bash
+./run.sh slam runs/<ts>-record.sensors      # or the .jsonl; agent --map/--viz runs work too
+```
+No dog needed. Corrects the dog's odometry wherever he came back to a place he'd already been, and writes `runs/<ts>-<script>.slam/`: `compare.png` (odometry map | corrected map, path in red), corrected `poses.jsonl`, `cloud.ply`, `grid.png`, `slam.json`. The **SLAM READOUT** gives the estimated drift ("correction at the end") and, for the drift test, start → end distance before and after: if you ended on the tape mark, the smaller the better. It needs a recording where he **walked and came back**: no closures = nothing corrected. Takes about 2 min for a 45-min recording. One-time setup (already done on this laptop): `python3 -m venv .venv-slam && .venv-slam/bin/pip install kiss-slam`.
+
 ## Visualization (Rerun, browser viewer)
 ```bash
 ./run.sh agent --viz "explore the room"            # live
@@ -101,6 +107,23 @@ Open the printed `http://localhost:9090/?url=...` in a **Windows** browser. Pane
 ./run.sh avoidtest --doorway [--seconds 3]
 ```
 Put him on a marked spot about 1 m in front of the doorway, facing it. Three trials from that mark; between trials, put him back and press SPACE: **C** avoidance ON, joystick 0.3; **B** avoidance OFF, the *same* joystick 0.3 (so C vs B differs only in avoidance, same units); **A** avoidance OFF, sport Move 0.3 m/s (what the agent does by default). Each row logs distance, speed and the per-direction minimum of `range_obstacle`. **B and A have no avoidance: if he's misaligned he walks into the frame. Stand at the doorway with the remote.**
+
+## Door test (scan the room, find the door, go through it)
+```bash
+./run.sh doortest              # scan, report, then asks before walking
+./run.sh doortest --scan-only  # scan and report only
+```
+Put him **within 2–3 m of the door** (the lidar map only reaches ~3 m) with **1 m clear all round** (he turns in place). He stands, turns 360° in 8 steps, then prints: where he is, the lidar obstacles (labelled with what the camera saw on them), the camera objects with lidar distance, and the openings, doors first (`#1 door 0.80 m wide, 2.30 m away at 163 deg left`). **Nothing walks until you press Enter** (go through #1) **or 2–9** (another); ESC stops. Then he walks to 1.3 m in front of it if it's further than 2.2 m, and `pass_gap` takes him through. If #1 says GAP, no door was found: move him closer and rerun. Without `./run.sh camcal` the camera bearings are approximate (labels still work). Logs: `runs/<ts>-doortest.jsonl`, `.sensors/` (replay, `./run.sh slam` works on it), `.map/`.
+
+## Gap pass (tight doorways / gaps): `G` in drive, `pass_gap` in the agent
+Put him 0.8–2 m in front of the opening, roughly facing it (`./run.sh`, then drive there). Press **G**. He measures the opening straight ahead, turns square to it, sidesteps onto its centre line, creeps through at 0.15 and re-centres from the lidar about 10 times a second. He stops by himself once his whole body is clear of the jambs. **SPACE or any drive key cancels.** He refuses without moving if the usable width is under 0.37 m (body 0.31 + 3 cm a side), the opening is over 2.5 m away or skewed over 45°, or his nose is already at the opening and off-centre. He stops early (and prints why) if a cell comes within 1 cm of his side, something is 10 cm in front of his nose, he makes no forward progress for 2.5 s, or the lidar goes quiet. Each press writes `runs/<ts>-gappass.json` with a trace (time, distance along, offset, heading error, commands, left/right clearance). In the agent the model calls `pass_gap(bearing)` and the run log gets an `event: "pass_gap"` row with the same trace. **Tuned only on a simulated dog.** Run it with avoidance OFF first: with it on, the dog's own avoidance may hold him at the jambs (reported as "no forward progress"). Stand at the opening with the remote.
+
+## Say (text to speech through the dog's speaker; no motion)
+```bash
+./run.sh say                  # type a line, Enter speaks it; Ctrl+D / Ctrl+C quits
+./run.sh say "hello there"    # once
+```
+Speech is made offline on the laptop: Piper if a `models/*.onnx` voice and `piper-tts` are installed, else `espeak-ng`. Then it goes to the dog's megaphone channel (`--file` uses the audio-file player instead). **Untested on the dog:** if it sounds fast and squeaky use `--rate 44100`; if nothing plays try `--file`.
 
 ## Camera calibration (once; needed before the agent gets `objects()`)
 ```bash

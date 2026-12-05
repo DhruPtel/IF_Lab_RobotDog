@@ -56,6 +56,11 @@ CAMERA_TILT_DEG = None   # optical axis below horizontal, dog standing. NOT MEAS
                          # by ./run.sh camdist from taped distances (paste its printed line).
 MODEL_PATH = ROOT / "models" / "yolov8n.pt"
 CONF_MIN = 0.35          # drop detections below this confidence
+# yolov8n at dog height in an office: these labels were (almost) always wrong (12-04 recordings:
+# refrigerator 13x on glass doors/panels, surfboard 6x, airplane, train). Keep only if this sure.
+UNLIKELY_INDOORS = {"refrigerator": 0.85, "surfboard": 0.9, "airplane": 0.9, "train": 0.9, "boat": 0.9,
+                    "bus": 0.9, "truck": 0.9, "car": 0.9, "skis": 0.9, "snowboard": 0.9, "kite": 0.9,
+                    "oven": 0.8, "couch": 0.6}
 DETECT_WIDTH = 640       # frames are scaled to this width before detection
 DETECT_THREADS = 2       # torch CPU threads
 SECTOR_MIN_DEG, SECTOR_MAX_DEG = 2.0, 10.0   # distance lookup: central half of the box, clamped
@@ -142,8 +147,13 @@ class Detector:
         self.warm()
         with self.lock:
             r = self.model.predict(image, verbose=False, conf=self.conf)[0]
-        return [(r.names[int(c)], float(p), tuple(float(v) for v in xyxy))
-                for c, p, xyxy in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxy.tolist())]
+        out = []
+        for c, p, xyxy in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxy.tolist()):
+            lab = r.names[int(c)]
+            if p < UNLIKELY_INDOORS.get(lab, 0.0):
+                continue                     # 12-04: glass panels/doors read as "refrigerator" (13x in 162 frames)
+            out.append((lab, float(p), tuple(float(v) for v in xyxy)))
+        return out
 
 
 def frame_image(frame, width=DETECT_WIDTH):
